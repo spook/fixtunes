@@ -1,0 +1,26 @@
+#!/usr/bin/perl -w
+use strict;
+use utf8;
+use open qw(:utf8);
+use MP3::Tag;
+
+binmode(STDOUT, ':encoding(UTF-8)');
+print "Using MP3::Tag version $MP3::Tag::VERSION\n";
+my $mp3 = MP3::Tag->new($ARGV[0], {encoding => 'utf8',
+                                   id3v2_unicode => 1,
+                                   id3v2_encoding => 'UTF-8'
+                                  });
+my ($title, $track, $artist, $album, $comment, $year, $genre) = $mp3->autoinfo();
+
+print "Source  : $ARGV[0]\n";
+print "Title   : $title\n";
+print "Track   : $track\n";
+print "Artist  : $artist\n";
+print "Album   : $album\n";
+print "Comment : $comment\n";
+print "Year    : $year\n";
+print "Genre   : $genre\n";
+
+print "\n";
+print "Newname : $artist/$album/$artist - $title.mp3\n";
+exit 0;

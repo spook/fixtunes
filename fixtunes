@@ -1,0 +1,97 @@
+#!/usr/bin/perl -w
+$|=1;
+
+# Rename this to "tuneup"?
+use strict;
+use utf8;
+use open qw(:utf8);
+use File::Find;
+use File::Path;
+use FixTunes;
+use Getopt::Long qw{:config no_ignore_case bundling};
+use Pod::Usage;
+
+#<<<
+my $opts = {};
+GetOptions($opts,
+            "force|f",
+            "help|h",
+            "make-cast|m=s",
+            "root|R=s",
+            "show-cast|s",
+            "transfer|t",
+            "verbose|v",
+            "remove|x",
+    ) or pod2usage(-verbose => 0,
+                   -exitval => 22,  # 22 = EINVAL Invalid argument
+                   -message => "*** Invalid option or bad syntax");
+pod2usage(-verbose => 0, -exitval => 0)
+    if $opts->{help};
+#>>>
+my $srclib = $ARGV[0];
+my $dstlib = $ARGV[1];
+die "*** Usage:  fixtunes SOURCE-LIB  NEW-DEST-LIB\n"
+  unless $srclib && $dstlib;
+
+find(\&process_file, $srclib);
+
+exit 0;
+
+sub process_file {
+  # $File::Find::dir is the current directory name,
+  # $_ is the current filename within that directory
+  # $File::Find::name is the complete pathname to the file.
+  my $full = $File::Find::name;
+  return if -d $full;
+
+  binmode(STDOUT, ':utf8');
+  print "Checking <$full>\n";
+  my $rel = $full;
+  $rel =~ s{^\Q$srclib\E\/?}{};  # Take off source lib base
+  my $nn = FixTunes::new_name($full, $rel);
+  print " becomes <$nn>\n\n";
+}
+
+__END__
+
+=head1 NAME
+
+fixtunes - Perform mass corrections to an entire music library
+
+=head1 SYNOPSIS
+
+ fixtunes [options] SRCLIB NEWLIB
+
+ Options:
+  -f    --force         Force removal of old files
+  -h    --help      Show this help
+  -m    --move      Move music files instead of copying them.
+                      This is faster but riskier.  Default is to copy.
+  -t    --test      Run in test mode, show what would happen but don't do it.
+  -v    --verbose   Show more output
+  
+ Arguments:
+  SRCLIB  Required.  Path to the music library to be corrected.
+          This shold be the top-level directory of the 
+          library, such as /home/alice/Music
+  
+  NEWLIB  Required.  Path for the top of the new music library.
+          This path should identify a directory; if the
+          directory does not exist it will be created.
+          Example:  /home/alice/SortedMusic
+
+=head1 DESCRIPTION
+
+This utility corrects the file name, directory structure, and meta tags
+for music files in a music library (directory tree).  
+It reads existing tags and uses heuristics to guess missing information
+from the file name and file path.
+
+This is not guaranteed to get it 100% correct!
+
+It is a first pass to correct the obvious errors and restructure your library.
+You should then use a detail-oriented tool, such as Picard from MusicBrainz,
+to fix the things this scrip cannot do.
+
+
+=cut
