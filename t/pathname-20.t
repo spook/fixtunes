@@ -312,6 +312,10 @@ my @fields = qw/
         ytid
 /;
 
+my $builder = Test::More->builder;
+binmode $builder->output,         ":encoding(utf8)";
+binmode $builder->failure_output, ":encoding(utf8)";
+binmode $builder->todo_output,    ":encoding(utf8)";
 foreach my $t (@fnams) {
     ++$fnum;
     my $ret = FixTunes::analyze_fnam($t->{in});
