@@ -17,31 +17,27 @@ binmode(STDOUT, ':encoding(UTF-8)');
 # Test with one file for now...
 my $fnam = $ARGV[0] || die "*** Give filename\n";
 
-my $ret = FixTunes::analyze_fnam($fnam);
-die "*** " . $ret->{err} . "\n" if $ret->{err};
+my $a = FixTunes::analyze_fnam($fnam);
+die "*** " . $a->{err} . "\n" if $a->{err};
 
 # Show results
-my $out    = $ret->{out}    || q{};
-my $artist = $ret->{artist} || q{};
-my $title  = $ret->{title}  || q{};
-my $subttl = $ret->{subttl} || q{};
-my $album  = $ret->{album}  || q{};
-my $suf    = $ret->{suf}    || q{};
-my $track  = $ret->{track}  || q{};
-my $ytid   = $ret->{ytid}   || q{};
-print "Artist = <$artist>\n";
-print "Title  = <$title>\n";
-print "Subttl = <$subttl>\n";
-print "Album  = <$album>\n";
-print "YT ID  = <$ytid>\n";
-print "Track  = <$track>\n";
-print "Suffix = <$suf>\n";
+print "Album    = <$a->{album}>\n";
+print "Artist   = <$a->{artist}>\n";
+print "Comment  = <$a->{comment}>\n";
+print "Composer = <$a->{composer}>\n";
+print "Subalbum = <$a->{subalbum}>\n";
+print "Subtitle = <$a->{subtitle}>\n";
+print "Suffix   = <$a->{suffix}>\n";
+print "Title    = <$a->{title}>\n";
+print "Track    = <$a->{track}>\n";
+print "Tracks   = <$a->{tracks}>\n";
+print "YTID     = <$a->{ytid}>\n";
 
-if ($fnam eq $out) {
+if ($fnam eq $a->{newname}) {
     print "No name change\n";
 }
 else {
-    print "Would rename\n" . "  from '$fnam'\n" . "    to '$out'\n";
+    print "Would rename\n" . "  from '$fnam'\n" . "    to '$a->{newname}'\n";
 }
 exit 0;
 
@@ -49,9 +45,9 @@ exit 0;
 package FixTunes;
 
 use Const::Fast;
+
 BEGIN {
-const our @SUFS => qw/mp3 m4a wav/;
-print "Set SUFS\n";
+    const our @SUFS => qw/mp3 m4a wav/;
 }
 
 # Cleanup and adjust attributes common to all methods.
@@ -66,14 +62,14 @@ sub common_munge {
         $a->{album} = $1;
     }
 
-    # Get "title (subttl)" and cleanup
+    # Get "title (subtitle)" and cleanup
     if ($a->{title} =~ s{\s\((.+?)\)$}{}) {
-        $a->{subttl} = $1;
+        $a->{subtitle} = $1;
     }
-    $a->{subttl} = q{} if lc($a->{subttl}) eq "audio";
-    $a->{subttl} = q{} if $a->{subttl} =~ m{\saudio$}i;
-    $a->{subttl} = q{} if lc($a->{subttl}) eq "video";
-    $a->{subttl} = q{} if $a->{subttl} =~ m{\svideo$}i;
+    $a->{subtitle} = q{} if lc($a->{subtitle}) eq "audio";
+    $a->{subtitle} = q{} if $a->{subtitle} =~ m{\saudio$}i;
+    $a->{subtitle} = q{} if lc($a->{subtitle}) eq "video";
+    $a->{subtitle} = q{} if $a->{subtitle} =~ m{\svideo$}i;
 
     # Extract subalbum
     if ($a->{album} =~ s{\s*\((.+?)\)\s*$}{}g) {$a->{subalbum} = $1;}
@@ -83,7 +79,7 @@ sub common_munge {
     }
 
     # Remove quotes, translate slashes
-    foreach my $attr (qw/album subalbum artist composer title subttl/) {
+    foreach my $attr (qw/album subalbum artist composer title subtitle/) {
         $a->{$attr} =~ s{^''(.+?)''$}{$1};    # Remove ''double single'' quotes
         $a->{$attr} =~ s{^'(.+?)'$}{$1};      # Remove single quotes
         $a->{$attr} =~ s{^"(.+?)"$}{$1};      # Remove double quotes
@@ -116,71 +112,80 @@ sub common_munge {
 
 sub dumb_stuff {
     my $a = shift;
-    
+
     # Fix  dumb things in my library
-    $a->{artist} =~ y{_}{&};                              # Underscore in artist is usually the ampersand
-    $a->{artist} =~ s{BON JOVI}{Bon Jovi};                # Fix case
-    $a->{artist} =~ s{Mettallica}{Metallica};             # Fix spelling
-    $a->{artist} =~ s{Jeff Beck栀}{Jeff Beck};             # Fix trailing asian character
-    $a->{artist} =~ s{Jeff Beck爀}{Jeff Beck};             # Fix trailing asian character
-    $a->{artist} =~ s{Jeff Beck最啕}{Jeff Beck};            # Fix trailing asian characters
-    $a->{title}  =~ s{(J)ig\s*\-\s*Saw}{$1igsaw}ig;       # Jigsaw is not hyphenated
-    $a->{title}  =~ s{\`}{'}g;                            # Reverse tic is usually forward apostrophe
-    $a->{title}  =~ s{\b(d)ont'}{$1on't}ig;               # Dont' to Don't
-    $a->{subttl} =~ s{\b(d)ont'}{$1on't}ig;               # Dont' to Don't
-    $a->{subttl} =~ s{bonus track}{Bonus Track}ig;        # Consistent case
-    $a->{album}  =~ s{Les Mis<E9>rables}{Les Misérables}; # Restore proper French char
+    $a->{artist} =~ y{_}{&};                         # Underscore in artist is usually the ampersand
+    $a->{artist} =~ s{BON JOVI}{Bon Jovi};           # Fix case
+    $a->{artist} =~ s{Mettallica}{Metallica};        # Fix spelling
+    $a->{artist} =~ s{Jeff Beck栀}{Jeff Beck};        # Fix trailing asian character
+    $a->{artist} =~ s{Jeff Beck爀}{Jeff Beck};        # Fix trailing asian character
+    $a->{artist} =~ s{Jeff Beck最啕}{Jeff Beck};       # Fix trailing asian characters
+    $a->{title}  =~ s{(J)ig\s*\-\s*Saw}{$1igsaw}ig;  # Jigsaw is not hyphenated
+    $a->{title}  =~ s{\`}{'}g;                       # Reverse tic is usually forward apostrophe
+    $a->{title}  =~ s{\b(d)ont'}{$1on't}ig;          # Dont' to Don't
+    $a->{subtitle} =~ s{\b(d)ont'}{$1on't}ig;                  # Dont' to Don't
+    $a->{subtitle} =~ s{bonus track}{Bonus Track}ig;           # Consistent case
+    $a->{album}    =~ s{Les Mis<E9>rables}{Les Misérables};    # Restore proper French char
 }
 
-
-sub new_name {
+sub analyze {
     my $full = shift;
     my $path = shift;
 
-    # Analyze it
+    # Partial analysis
     my $f = analyze_fnam($path);
     my $m = analyze_metadata($full);
     if ($f->{err} || $m->{err}) {
         my ($base) = ::fileparse($path);
-        return "Unrecognizable/$base";
+        return {
+            err     => "Unrecognizable",
+            newname => "Unrecognizable/$base"
+        };
     }
 
-    # Get the part we'll use
-    my $artist = $m->{artist} || $f->{artist} || "Unknown";
-    my $album  = $m->{album}  || $f->{album}  || "No Album";
-    my $title  = $m->{title}  || $f->{title}  || "No Title";
-    my $subttl = $m->{subttl} || $f->{subttl} || q{};
-    my $year   = $m->{year}   || $f->{year}   || 0;
-    my $suffix = $f->{suffix} || "mp3";
+    # Merge the partial analyses
+    my $defaults = {
+        artist => 'Unknown',
+        album  => '-no-album-',
+        title  => '-no-title-',
+        year   => 0,
+        track  => 0,
+        tracks => 0,
+    };
+    my $a = {};
+    foreach my $attr (keys %$f) {
+        $a->{$attr} = $m->{$attr} || $f->{$attr} || $defaults->{$attr} || q{};
+    }
 
     # Build new name with this format: A/B (Y)/A - T (S).x
-    my $newname = $artist;
+    my $newname = $a->{artist};
     $newname .= '/';
-    $newname .= $album;
-    $newname .= " ($year)" if $year;
+    $newname .= $a->{album};
+    $newname .= " ($a->{year})" if $a->{year};
     $newname .= '/';
-    $newname .= $artist;
+    $newname .= $a->{artist};
     $newname .= " - ";
-    $newname .= $title;
-    $newname .= " ($subttl)" if $subttl;
-    $newname .= '.' . $suffix;
+    $newname .= $a->{title};
+    $newname .= " ($a->{subtitle})" if $a->{subtitle};
+    $newname .= '.' . $a->{suffix};
+    $a->{newname} = $newname;
 
-    return $newname;
+    return $a;
 }
 
 sub analyze_fnam {
-    my $path   = shift;
-    my $err    = q{};
-    my $doubt  = q{};
-    my $suf    = q{};
-    my $artist = q{};
-    my $title  = q{};
-    my $subttl = q{};
-    my $album  = q{};
-    my $subalb = q{};
-    my $seq    = 0;
-    my $track  = 0;
-    my $year   = 0;
+    my $path     = shift;
+    my $err      = q{};
+    my $doubt    = q{};
+    my $suf      = q{};
+    my $artist   = q{};
+    my $title    = q{};
+    my $subtitle = q{};
+    my $album    = q{};
+    my $subalb   = q{};
+    my $seq      = 0;
+    my $track    = 0;
+    my $year     = 0;
 
     # Split the path
     my ($fnam, $dirz) = ::fileparse($path);    # Suffix handled specially below
@@ -231,6 +236,7 @@ sub analyze_fnam {
 
     # Fixup and extract suffix
     foreach my $sx (@FixTunes::SUFS) {
+
         # Remove multiple suffixes
         while ($fnam =~ s{\.$sx\.$sx$}{.$sx}i) { }
 
@@ -353,7 +359,7 @@ sub analyze_fnam {
         composer => q{},
         sequence => $seq,
         subalbum => q{},
-        subttl   => $subttl,
+        subtitle => $subtitle,
         suffix   => $suf,
         title    => $title,
         track    => $track,
@@ -369,8 +375,8 @@ sub analyze_fnam {
         $out .= " - " if $out;
         $out .= $f->{title};
     }
-    if ($f->{subttl}) {
-        $out .= " ($f->{subttl})";
+    if ($f->{subtitle}) {
+        $out .= " ($f->{subtitle})";
     }
     if ($f->{album}) {
         $out .= " - " if $out;
@@ -379,44 +385,14 @@ sub analyze_fnam {
     $out .= ".$f->{suffix}";
 
     # Return results
-    $f->{out} = $out;
+    $f->{newname} = $out;
     return $f;
 }
 
-# Make the filename safe for use on a bash/sh/csh etc shell
-sub shell_safe_filename {
-    my $fnam = shift;
-    $fnam =~ s{'}{'"'"'}mg;    # Ugly but works
-    return "'$fnam'";
-}
-
-# Parses a track number as "3" or "3/14", where the latter includes the total tracks
-sub parse_tracks {
-    my $str = shift;
-    if ($str =~ m{(\d+)/(\d+)}) {
-        return (int($1), int($2));
-    }
-    return (int($str), 0);
-}
-
 sub analyze_metadata {
-    my $path  = shift;
-    my $err   = q{};
-    my $doubt = q{};
-
-    my $artist   = q{};
-    my $album    = q{};
-    my $composer = q{};
-    my $comment  = q{};
-    my $genre    = q{};
-    my $title    = q{};
-    my $subttl   = q{};
-    my $track    = 0;
-    my $tracks   = 0;
-    my $year     = 0;
-    my $ytid     = q{};
-
-    my $mp3 = MP3::Tag->new(
+    my $path   = shift;
+    my $tracks = 0;
+    my $mp3    = MP3::Tag->new(
         $path,
         {   id3v2_unicode  => 1,
             id3v2_encoding => 'UTF-8',
@@ -424,7 +400,7 @@ sub analyze_metadata {
         }
     );
     return {err => "Cannot probe metadata: $?"} unless $mp3;
-    ($title, $track, $artist, $album, $comment, $year, $genre) = $mp3->autoinfo();
+    my ($title, $track, $artist, $album, $comment, $year, $genre) = $mp3->autoinfo();
     ($track, $tracks) = parse_tracks($track) if $track;
 
     #    my $ssf = shell_safe_filename($path);
@@ -444,69 +420,42 @@ sub analyze_metadata {
     #            :                                                          0;
     #    }
 
-    # Misc fixes
-    $artist   =~ s{^'(.+?)'$}{$1};        # Remove single quotes
-    $artist   =~ s{^"(.+?)"$}{$1};        # Remove double quotes
-    $artist   =~ y{/}{-};                 # Translate slashes
-    $composer =~ s{^'(.+?)'$}{$1};        # Remove single quotes
-    $composer =~ s{^"(.+?)"$}{$1};        # Remove double quotes
-    $composer =~ y{/}{-};                 # Translate slashes
-    $title    =~ s{^'(.+?)'$}{$1};        # Remove single quotes
-    $title    =~ s{^"(.+?)"$}{$1};        # Remove double quotes
-    $title    =~ y{/}{-};                 # Translate slashes
-    $album    =~ s{\s*\(.+?\)\s*$}{}g;    # Remove (subalbum) info, we don't use it
-    $album    =~ s{\s*\[.+?\]\s*$}{}g;    # Remove [subalbum] info, we don't use it
-    $album    =~ y{/}{-};                 # Translate slashes
-
-    if (!$album && $title =~ s{\s\(From '(.+?)'\)$}{}i) {
-
-        # Get "title (from 'album')"
-        $album = $1;
-        $album =~ s{\s*\(.+?\)\s*$}{}g;    # Remove (subalbum) info, we don't use it
-        $album =~ s{\s*\[.+?\]\s*$}{}g;    # Remove [subalbum] info, we don't use it
-        $album =~ y{/}{-};                 # Translate slashes
-    }
-
-    # If the album begins with the artist and a delimiter, remove it
-    $album =~ s{\Q${artist}\E\s*[:*|-]\s*}{}i;
-
-    # Track prefix in title?
-    if ($title =~ s{^(\d\d)\s+}{}) {    # this removes it
-        $track = ($track, $tracks) = parse_tracks($1)
-            unless $track;              # Unless we already read the track from the metatag
-    }
-
-    # Suffix in title?
-    $title =~ s{\.mp3$}{}i;             # TODO: other suffixes too
-
-    # YTID in comment?
-    if (!$ytid && $comment =~ m{\b([a-zA-Z0-9_-]{11})\b}i) {$ytid = $1;}
-
-    # Other trims...
-    if ($title =~ s{\s\((.+?)\)$}{}) {$subttl = $1}    # Get "title (subttl)"
-    $subttl = q{} if lc($subttl) eq "audio";
-    $subttl = q{} if $subttl =~ m{\saudio$}i;
-    $subttl = q{} if lc($subttl) eq "video";
-    $subttl = q{} if $subttl =~ m{\svideo$}i;
-    $subttl =~ y{/}{-};                                # Translate slashes
-
-    # What did we get?
-    return {
-        err      => $err,
+    # Cleanups
+    my $m = {
+        err      => q{},
         album    => $album,
         artist   => $artist,
         comment  => $comment,
-        composer => $composer,
+        composer => q{},
+        genre    => $genre,
         sequence => 0,
         subalbum => q{},
-        subttl   => $subttl,
+        subtitle => q{},
         suffix   => q{},
         title    => $title,
         track    => $track,
         tracks   => $tracks,
         year     => $year,
-        ytid     => $ytid,
+        ytid     => q{},
     };
+    common_munge($m);
+    return $m;
+}
+
+# Make the filename safe for use on a bash/sh/csh etc shell
+sub shell_safe_filename {
+    my $fnam = shift;
+    $fnam =~ s{'}{'"'"'}mg;    # Ugly but works
+    return "'$fnam'";
+}
+
+# Parses a track number as "3" or "3/14", where the latter includes the total tracks
+sub parse_tracks {
+    my $str = shift;
+    if ($str =~ m{(\d+)/(\d+)}) {
+        return (int($1), int($2));
+    }
+    return (int($str), 0);
 }
 
 1;

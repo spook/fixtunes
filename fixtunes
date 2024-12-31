@@ -1,5 +1,5 @@
 #!/usr/bin/perl -w
-$|=1;
+$| = 1;
 
 # Rename this to "tuneup"?
 use strict;
@@ -31,25 +31,37 @@ pod2usage(-verbose => 0, -exitval => 0)
 my $srclib = $ARGV[0];
 my $dstlib = $ARGV[1];
 die "*** Usage:  fixtunes SOURCE-LIB  NEW-DEST-LIB\n"
-  unless $srclib && $dstlib;
+    unless $srclib && $dstlib;
 
 find(\&process_file, $srclib);
 
 exit 0;
 
 sub process_file {
-  # $File::Find::dir is the current directory name,
-  # $_ is the current filename within that directory
-  # $File::Find::name is the complete pathname to the file.
-  my $full = $File::Find::name;
-  return if -d $full;
 
-  binmode(STDOUT, ':utf8');
-  print "Checking <$full>\n";
-  my $rel = $full;
-  $rel =~ s{^\Q$srclib\E\/?}{};  # Take off source lib base
-  my $nn = FixTunes::new_name($full, $rel);
-  print " becomes <$nn>\n\n";
+    # $File::Find::dir is the current directory name,
+    # $_ is the current filename within that directory
+    # $File::Find::name is the complete pathname to the file.
+    my $full = $File::Find::name;
+    return if -d $full;
+
+    binmode(STDOUT, ':utf8');
+    print "Checking <$full>\n";
+    my $rel = $full;
+    $rel =~ s{^\Q$srclib\E\/?}{};    # Take off source lib base
+    my $a = FixTunes::analyze($full, $rel);
+    if ($a->{err}) {
+        print " FAILS with $a->{err}\n\n";
+    }
+    else {
+        print " becomes <$a->{newname}>\n";
+        foreach my $attr (sort keys %$a) {
+            next if $attr eq 'err';
+            next if $attr eq 'newname';
+            printf " %8s = %s\n", $attr, $a->{$attr} || q{};
+        }
+        print "\n";
+    }
 }
 
 __END__
