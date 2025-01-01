@@ -20,7 +20,7 @@ my $fnam = $ARGV[0] || die "*** Give filename\n";
 my $a = FixTunes::analyze_fnam($fnam);
 die "*** " . $a->{err} . "\n" if $a->{err};
 
-# Show results
+# Show results  *** Use @FixTunes::ATTRS
 print "Album    = <$a->{album}>\n";
 print "Artist   = <$a->{artist}>\n";
 print "Comment  = <$a->{comment}>\n";
@@ -48,84 +48,23 @@ use Const::Fast;
 
 BEGIN {
     const our @SUFS => qw/mp3 m4a wav/;
-}
-
-# Cleanup and adjust attributes common to all methods.
-#   Applies fixes in-place to the hashref values.
-sub common_munge {
-    my $a = shift;
-
-    # Get "title (from 'album')"
-    if (  !$a->{album}
-        && $a->{title} =~ s{\s\(From '(.+?)'\)$}{}i)
-    {
-        $a->{album} = $1;
-    }
-
-    # Get "title (subtitle)" and cleanup
-    if ($a->{title} =~ s{\s\((.+?)\)$}{}) {
-        $a->{subtitle} = $1;
-    }
-    $a->{subtitle} = q{} if lc($a->{subtitle}) eq "audio";
-    $a->{subtitle} = q{} if $a->{subtitle} =~ m{\saudio$}i;
-    $a->{subtitle} = q{} if lc($a->{subtitle}) eq "video";
-    $a->{subtitle} = q{} if $a->{subtitle} =~ m{\svideo$}i;
-
-    # Extract subalbum
-    if ($a->{album} =~ s{\s*\((.+?)\)\s*$}{}g) {$a->{subalbum} = $1;}
-    if ($a->{album} =~ s{\s*\[(.+?)\]\s*$}{}g) {
-        $a->{subalbum} .= " - " if $a->{subalbum};
-        $a->{subalbum} .= $1;
-    }
-
-    # Remove quotes, translate slashes
-    foreach my $attr (qw/album subalbum artist composer title subtitle/) {
-        $a->{$attr} =~ s{^''(.+?)''$}{$1};    # Remove ''double single'' quotes
-        $a->{$attr} =~ s{^'(.+?)'$}{$1};      # Remove single quotes
-        $a->{$attr} =~ s{^"(.+?)"$}{$1};      # Remove double quotes
-        $a->{$attr} =~ y{/}{-};               # Might be used in a filename
-    }
-
-    # If the album begins with the artist and a delimiter, remove it
-    $a->{album} =~ s{\Q$a->{artist}\E\s*[:*|-]\s*}{}i;
-
-    # Track prefix in title?
-    if ($a->{title} =~ s{^(\d\d)\s+}{}) {    # this removes it
-        ($a->{track}, $a->{tracks}) = parse_tracks($1)
-            unless $a->{track};              # Unless we already read the track from the metatag
-    }
-
-    # Suffix in title?  If so, remove it
-    foreach my $suf (@FixTunes::SUFS) {
-        $a->{title} =~ s{\.$suf$}{}i;
-    }
-
-    # YTID in comment?  Copy it but leave it there
-    if (  !$a->{ytid}
-        && $a->{comment} =~ m{\b([a-zA-Z0-9_-]{11})\b}i)
-    {
-        $a->{ytid} = $1;
-    }
-
-    return $a;
-}
-
-sub dumb_stuff {
-    my $a = shift;
-
-    # Fix  dumb things in my library
-    $a->{artist} =~ y{_}{&};                         # Underscore in artist is usually the ampersand
-    $a->{artist} =~ s{BON JOVI}{Bon Jovi};           # Fix case
-    $a->{artist} =~ s{Mettallica}{Metallica};        # Fix spelling
-    $a->{artist} =~ s{Jeff Beck栀}{Jeff Beck};        # Fix trailing asian character
-    $a->{artist} =~ s{Jeff Beck爀}{Jeff Beck};        # Fix trailing asian character
-    $a->{artist} =~ s{Jeff Beck最啕}{Jeff Beck};       # Fix trailing asian characters
-    $a->{title}  =~ s{(J)ig\s*\-\s*Saw}{$1igsaw}ig;  # Jigsaw is not hyphenated
-    $a->{title}  =~ s{\`}{'}g;                       # Reverse tic is usually forward apostrophe
-    $a->{title}  =~ s{\b(d)ont'}{$1on't}ig;          # Dont' to Don't
-    $a->{subtitle} =~ s{\b(d)ont'}{$1on't}ig;                  # Dont' to Don't
-    $a->{subtitle} =~ s{bonus track}{Bonus Track}ig;           # Consistent case
-    $a->{album}    =~ s{Les Mis<E9>rables}{Les Misérables};    # Restore proper French char
+    const our @ATTRS => qw/
+        err
+        path
+        album
+        artist
+        comment
+        composer
+        sequence
+        subalbum
+        subtitle
+        suffix
+        title
+        track
+        tracks
+        year
+        ytid
+        /;
 }
 
 sub analyze {
@@ -144,18 +83,21 @@ sub analyze {
     }
 
     # Merge the partial analyses
-    my $defaults = {
+    my $d = {    # d = defaults
         artist => 'Unknown',
-        album  => '-no-album-',
-        title  => '-no-title-',
+        album  => '--No-Album--',
+        title  => '--No-Title--',
         year   => 0,
         track  => 0,
         tracks => 0,
     };
     my $a = {};
-    foreach my $attr (keys %$f) {
-        $a->{$attr} = $m->{$attr} || $f->{$attr} || $defaults->{$attr} || q{};
+    foreach my $attr (@FixTunes::ATTRS) {
+        $a->{$attr} = $m->{$attr} || $f->{$attr} || $d->{$attr} // q{};
     }
+
+    # Fix dumb stuff
+    dumb_stuff($a);
 
     # Build new name with this format: A/B (Y)/A - T (S).x
     my $newname = $a->{artist};
@@ -353,6 +295,7 @@ sub analyze_fnam {
     # Cleanups
     my $f = {
         err      => $err,
+        path     => $path,
         album    => $album,
         artist   => $artist,
         comment  => q{},
@@ -389,6 +332,7 @@ sub analyze_fnam {
     return $f;
 }
 
+# Look at the tags
 sub analyze_metadata {
     my $path   = shift;
     my $tracks = 0;
@@ -401,6 +345,7 @@ sub analyze_metadata {
     );
     return {err => "Cannot probe metadata: $?"} unless $mp3;
     my ($title, $track, $artist, $album, $comment, $year, $genre) = $mp3->autoinfo();
+    my $oldtrack = $track;
     ($track, $tracks) = parse_tracks($track) if $track;
 
     #    my $ssf = shell_safe_filename($path);
@@ -420,9 +365,19 @@ sub analyze_metadata {
     #            :                                                          0;
     #    }
 
-    # Cleanups
+    # Cleanups.
+    # Fields with underscore are "original" tag values,
+    #   so we can tell if they're changed, and we need to update the tag.
     my $m = {
-        err      => q{},
+        err  => q{},
+        path => $path,
+        _album   => $album,
+        _artist  => $artist,
+        _comment => $comment,
+        _genre   => $genre,
+        _title   => $title,
+        _track   => $oldtrack,
+        _year    => $year,
         album    => $album,
         artist   => $artist,
         comment  => $comment,
@@ -442,11 +397,87 @@ sub analyze_metadata {
     return $m;
 }
 
-# Make the filename safe for use on a bash/sh/csh etc shell
-sub shell_safe_filename {
-    my $fnam = shift;
-    $fnam =~ s{'}{'"'"'}mg;    # Ugly but works
-    return "'$fnam'";
+# Cleanup and adjust attributes common to all methods.
+#   Applies fixes in-place to the hashref values.
+sub common_munge {
+    my $a = shift;
+
+    # Get "title (from 'album')"
+    if (  !$a->{album}
+        && $a->{title} =~ s{\s\(From '(.+?)'\)$}{}i)
+    {
+        $a->{album} = $1;
+    }
+
+    # Get "title (subtitle)" and cleanup
+    if ($a->{title} =~ s{\s\((.+?)\)$}{}) {
+        $a->{subtitle} = $1;
+    }
+    $a->{subtitle} = q{} if lc($a->{subtitle}) eq "audio";
+    $a->{subtitle} = q{} if $a->{subtitle} =~ m{\saudio$}i;
+    $a->{subtitle} = q{} if lc($a->{subtitle}) eq "video";
+    $a->{subtitle} = q{} if $a->{subtitle} =~ m{\svideo$}i;
+
+    # Extract subalbum
+    if ($a->{album} =~ s{\s*\((.+?)\)\s*$}{}g) {$a->{subalbum} = $1;}
+    if ($a->{album} =~ s{\s*\[(.+?)\]\s*$}{}g) {
+        $a->{subalbum} .= " - " if $a->{subalbum};
+        $a->{subalbum} .= $1;
+    }
+
+    # Remove quotes, translate slashes
+    foreach my $attr (qw/album subalbum artist composer title subtitle/) {
+        $a->{$attr} =~ s{^''(.+?)''$}{$1};    # Remove ''double single'' quotes
+        $a->{$attr} =~ s{^'(.+?)'$}{$1};      # Remove single quotes
+        $a->{$attr} =~ s{^"(.+?)"$}{$1};      # Remove double quotes
+        $a->{$attr} =~ y{/}{-};               # Might be used in a filename
+    }
+
+    # If the album begins with the artist and a delimiter, remove it
+    $a->{album} =~ s{\Q$a->{artist}\E\s*[:*|-]\s*}{}i;
+
+    # Track prefix in title?
+    if ($a->{title} =~ s{^(\d\d)\s+}{}) {    # this removes it
+        ($a->{track}, $a->{tracks}) = parse_tracks($1)
+            unless $a->{track};              # Unless we already read the track from the metatag
+    }
+
+    # Suffix in title?  If so, remove it
+    foreach my $suf (@FixTunes::SUFS) {
+        $a->{title} =~ s{\.$suf$}{}i;
+    }
+
+    # YTID in comment?  Copy it but leave it there
+    if (  !$a->{ytid}
+        && $a->{comment} =~ m{\b([a-zA-Z0-9_-]{11})\b}i)
+    {
+        $a->{ytid} = $1;
+    }
+
+    return $a;
+}
+
+sub dumb_stuff {
+    my $a = shift;
+
+    # Fix  dumb things in my library
+    $a->{artist} =~ y{_}{&};                         # Underscore in artist is usually the ampersand
+    $a->{artist} =~ s{BON JOVI}{Bon Jovi};           # Fix case
+    $a->{artist} =~ s{Mettallica}{Metallica};        # Fix spelling
+    $a->{artist} =~ s{Jeff Beck栀}{Jeff Beck};        # Fix trailing asian character
+    $a->{artist} =~ s{Jeff Beck爀}{Jeff Beck};        # Fix trailing asian character
+    $a->{artist} =~ s{Jeff Beck最啕}{Jeff Beck};       # Fix trailing asian characters
+    $a->{title}  =~ s{(J)ig\s*\-\s*Saw}{$1igsaw}ig;  # Jigsaw is not hyphenated
+    $a->{title}  =~ s{\`}{'}g;                       # Reverse tic is usually forward apostrophe
+    $a->{title}  =~ s{\b(d)ont'}{$1on't}ig;          # Dont' to Don't
+    $a->{subtitle} =~ s{\b(d)ont'}{$1on't}ig;                  # Dont' to Don't
+    $a->{subtitle} =~ s{bonus track}{Bonus Track}ig;           # Consistent case
+    $a->{album}    =~ s{Les Mis<E9>rables}{Les Misérables};    # Restore proper French char
+
+    if ($a->{album} =~ m{Les Misérables}i) {
+        $a->{artist}   = "Alain Boublil";
+        $a->{composer} = "Claude‐Michel Schönberg";
+    }
 }
 
 # Parses a track number as "3" or "3/14", where the latter includes the total tracks
@@ -456,6 +487,13 @@ sub parse_tracks {
         return (int($1), int($2));
     }
     return (int($str), 0);
+}
+
+# Make the filename safe for use on a bash/sh/csh etc shell
+sub shell_safe_filename {
+    my $fnam = shift;
+    $fnam =~ s{'}{'"'"'}mg;    # Ugly but works
+    return "'$fnam'";
 }
 
 1;

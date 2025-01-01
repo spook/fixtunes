@@ -4,7 +4,8 @@ $| = 1;
 # Rename this to "tuneup"?
 use strict;
 use utf8;
-use open qw(:utf8);
+use open   qw(:utf8);
+use Encode qw/decode/;
 use File::Find;
 use File::Path;
 use FixTunes;
@@ -33,7 +34,9 @@ my $dstlib = $ARGV[1];
 die "*** Usage:  fixtunes SOURCE-LIB  NEW-DEST-LIB\n"
     unless $srclib && $dstlib;
 
+print "my \@mods = (\n";
 find(\&process_file, $srclib);
+print ");\n";
 
 exit 0;
 
@@ -42,26 +45,28 @@ sub process_file {
     # $File::Find::dir is the current directory name,
     # $_ is the current filename within that directory
     # $File::Find::name is the complete pathname to the file.
-    my $full = $File::Find::name;
+    # We have to decode() these to get the correct utf-8 strings
+    my $full = decode('utf8', $File::Find::name);
     return if -d $full;
 
     binmode(STDOUT, ':utf8');
-    print "Checking <$full>\n";
+    print "{ oldpath  => q{$full},\n";
     my $rel = $full;
     $rel =~ s{^\Q$srclib\E\/?}{};    # Take off source lib base
     my $a = FixTunes::analyze($full, $rel);
     if ($a->{err}) {
-        print " FAILS with $a->{err}\n\n";
+        print "  err      => q{$a->{err}}\n";
     }
     else {
-        print " becomes <$a->{newname}>\n";
+        print "  newpath  => q{$dstlib/$a->{newname}},\n";
         foreach my $attr (sort keys %$a) {
             next if $attr eq 'err';
             next if $attr eq 'newname';
-            printf " %8s = %s\n", $attr, $a->{$attr} || q{};
+            next if $attr =~ m{^_};
+            printf "  %8s => q{%s},\n", $attr, $a->{$attr} // q{};
         }
-        print "\n";
     }
+    print "},\n\n";
 }
 
 __END__
