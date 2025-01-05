@@ -5,6 +5,17 @@ use open qw(:utf8);
 use File::Basename;
 use MP3::Tag;
 
+# TODO List:
+#   Fn to set tags to match $a->{}
+#   Conversion of various types to one type, eg: ogg to mp3
+#     ffmpeg -i $src.ogg -map_metadata 0:s:0 -id3v2_version 3 -write_id3v1 1 $out.mpg
+#   or better:
+#     ffmpeg -n -i $INFILE -c:a libmp3lame -q:a 1 -ar 44100 -map_metadata 0 -map_metadata 0:s:0 -id3v2_version 3 -vn $OUTFILE.mp3
+#   If no info but have a YTID, look it up
+#   If still no info, fingerprint it thru musicbrainz
+#
+#   Converter script to preserve rhythmbox star ratings & playlists
+
 #         ------- Local main for testing -------
 package main;
 
@@ -47,7 +58,7 @@ package FixTunes;
 use Const::Fast;
 
 BEGIN {
-    const our @SUFS => qw/mp3 m4a wav/;
+    const our @SUFS => qw/mp3 m4a ogg wav/;
     const our @ATTRS => qw/
         err
         path
@@ -77,8 +88,8 @@ sub analyze {
     if ($f->{err} || $m->{err}) {
         my ($base) = ::fileparse($path);
         return {
-            err     => "Unrecognizable",
-            newname => "Unrecognizable/$base"
+            err     => "Unrecognized",
+            newname => "Unrecognized/$base"
         };
     }
 
@@ -100,6 +111,8 @@ sub analyze {
     dumb_stuff($a);
 
     # Build new name with this format: A/B (Y)/A - T (S).x
+    # *** TEMP - this doesn't belong here, should be in the caller,
+    #   using some pattern string to construct it
     my $newname = $a->{artist};
     $newname .= '/';
     $newname .= $a->{album};
@@ -116,7 +129,7 @@ sub analyze {
 }
 
 sub analyze_fnam {
-    my $path     = shift;
+    my $path     = shift;   # $path is relative to the source library
     my $err      = q{};
     my $doubt    = q{};
     my $suf      = q{};
@@ -148,9 +161,12 @@ sub analyze_fnam {
     elsif (@dirs == 1) {
 
         # Warning: these patterns will break after the year 2099 ;^)
-        if (   $dirs[-1] =~ m{\s*(?<artist>.+?)\s*—\s*(?<album>.+?)\s+\((?<year>19\d\d|20\d\d)\)$}
-            || $dirs[-1] =~ m{\s*(?<artist>.+?)\s*--\s*(?<album>.+?)\s+\((?<year>19\d\d|20\d\d)\)$}
-            || $dirs[-1] =~ m{\s*(?<artist>.+?)\s+\-\s+(?<album>.+?)\s+\((?<year>19\d\d|20\d\d)\)$})
+        if ($dirs[-1]
+            =~ m{\s*(?<artist>.+?)\s*—\s*(?<album>.+?)\s+[\(\[](?<year>19\d\d|20\d\d)[\)\]]$}
+            || $dirs[-1]
+            =~ m{\s*(?<artist>.+?)\s*--\s*(?<album>.+?)\s+[\(\[](?<year>19\d\d|20\d\d)[\)\]]$}
+            || $dirs[-1]
+            =~ m{\s*(?<artist>.+?)\s+\-\s+(?<album>.+?)\s+[\(\[](?<year>19\d\d|20\d\d)[\)\]]$})
         {
             $artist = $+{artist};
             $album  = $+{album};
@@ -171,7 +187,7 @@ sub analyze_fnam {
         # two or more
         $artist = $dirs[-2];
         $album  = $dirs[-1];
-        if ($album =~ s{\s+\((19\d\d|20\d\d)\)\s*$}{}) {
+        if ($album =~ s{\s+[\(\[](19\d\d|20\d\d)[\)\]]\s*$}{}) {
             $year = $1;
         }
     }
@@ -365,12 +381,11 @@ sub analyze_metadata {
     #            :                                                          0;
     #    }
 
-    # Cleanups.
     # Fields with underscore are "original" tag values,
     #   so we can tell if they're changed, and we need to update the tag.
     my $m = {
-        err  => q{},
-        path => $path,
+        err      => q{},
+        path     => $path,
         _album   => $album,
         _artist  => $artist,
         _comment => $comment,
@@ -397,19 +412,98 @@ sub analyze_metadata {
     return $m;
 }
 
+# Build the newpath given a template.
+# Default template is %R/%a/%l%Y/%a - %t.%e
+#
+#     % => literal '%'
+#     t => title
+#     a => artist
+#     l => album
+#     y => year
+#     Y => " (year)" or blank if none
+#     g => genre
+#     c => comment
+#     n => track (just the first number if n/m)
+#     e => suffix without the leading dot
+#     R => Root of library (eg /home/alice/Music)
+#
+sub build_newpath {
+    my $a        = shift;
+    my $template = shift || '%R/%a/%l%Y/%a - %t.%e';
+    my $newpath  = $template;
+
+    # If any of the values have %-escapes in them,
+    # we must prevent these replacement values from
+    # getting altered themselves.
+    # We do this by double-%-ing them; which will get
+    # put back at the last step below.
+    my $title   = $a->{title};
+    my $artist  = $a->{artist};
+    my $album   = $a->{album};
+    my $year    = $a->{year};
+    my $genre   = $a->{genre};
+    my $comment = $a->{comment};
+    my $track   = $a->{track};
+    my $suffix  = $a->{suffix};
+    my $newroot = $a->{newroot};
+
+    $title   =~ s{\%}{\%\%}g;
+    $artist  =~ s{\%}{\%\%}g;
+    $album   =~ s{\%}{\%\%}g;
+    $year    =~ s{\%}{\%\%}g;
+    $genre   =~ s{\%}{\%\%}g;
+    $comment =~ s{\%}{\%\%}g;
+    $track   =~ s{\%}{\%\%}g;
+    $suffix  =~ s{\%}{\%\%}g;
+    $newroot =~ s{\%}{\%\%}g;
+
+    # Token replacements
+    $newpath =~ s{\%t} {$title}g;
+    $newpath =~ s{\%a} {$artist}g;
+    $newpath =~ s{\%l} {$album}g;
+    $newpath =~ s{\%y} {$year}g;
+    $newpath =~ s{\%Y} { \($year\)}g
+        if $year;
+    $newpath =~ s{\%g} {$genre}g;
+    $newpath =~ s{\%c} {$comment}g;
+    $newpath =~ s{\%n} {$track}g;
+    $newpath =~ s{\%e} {$suffix}g;
+    $newpath =~ s{\%R} {$newroot}g;
+    $newpath =~ s{\%\%}{\%}g;              # Must do this last
+
+    # Done
+    $a->{newpath} = $newpath;
+    return $newpath;
+}
+
 # Cleanup and adjust attributes common to all methods.
 #   Applies fixes in-place to the hashref values.
 sub common_munge {
     my $a = shift;
 
-    # Get "title (from 'album')"
+    # Artist - remove "featuring..." etc
+    if ($a->{artist} =~ s{\s+((feat\.?|featuring)\s.+?$)}{}i) {
+        $a->{comment} .= " - " if $a->{comment};
+        $a->{comment} .= $1;
+    }
+
+    #  also... TODO
+    #  "With Vocals By..."
+
+    # Parse "title (from 'album')"
     if (  !$a->{album}
         && $a->{title} =~ s{\s\(From '(.+?)'\)$}{}i)
     {
         $a->{album} = $1;
     }
 
-    # Get "title (subtitle)" and cleanup
+    # Parse 'title --- subtitle' format.
+    #   We encode in this format when storing back the tag
+    if ($a->{title} =~ s{^\s*(.+?)\s+---\s+(.+?)\s*$}{$1}) {
+        $a->{subtitle} .= $2;
+    }
+
+    # Parse "title (subtitle)" and cleanup
     if ($a->{title} =~ s{\s\((.+?)\)$}{}) {
         $a->{subtitle} = $1;
     }
@@ -418,19 +512,52 @@ sub common_munge {
     $a->{subtitle} = q{} if lc($a->{subtitle}) eq "video";
     $a->{subtitle} = q{} if $a->{subtitle} =~ m{\svideo$}i;
 
-    # Extract subalbum
-    if ($a->{album} =~ s{\s*\((.+?)\)\s*$}{}g) {$a->{subalbum} = $1;}
-    if ($a->{album} =~ s{\s*\[(.+?)\]\s*$}{}g) {
+    # Parse 'album --- subalbum' format.
+    #   We encode in this format when storing back the tag
+    if ($a->{album} =~ s{^\s*(.+?)\s+---\s+(.+?)\s*$}{$1}) {
+        $a->{subalbum} .= $2;
+    }
+
+    # Extract Publishing House Label strings from album
+    # Examples:
+    #   [1988 EMI CDP 7 46733 2] Germany
+    #   [1987 Polygram 824 151-2 M-1] USA
+    #   [1985 EMI CDP 7 46025 2] Japan
+    #   [1987 Brain 825 739-2] Germany
+    #   [1987 Polydor 825 090-2] Germany
+    #   [1987 Brain 825 739-2] Germany
+    #   [1983 Mercury ‎814 297-2 M-1] USA
+    #   [1987 Polygram 824 146-2 M-1] Germany
+    #   [2004 Steamhammer SPV 085-69532 CD] Germany
+    #   [1989 Mercury PPD-8011] Japan
+    #   [1989 Reprise 7599-26074-2] Germany
+    # These are exceptions to the format, they're not caught here
+    #   .32VD-1122.Japan
+    #   [Japan 1st Press,32DP 453,CBS-SONY Inc)
+    if ($a->{album} =~ s{\s(\[(19|20)\d\d\s+\w+(\s+[\w\d\-]+)+\]\s+\w+)}{}i) {
+        $a->{comment} .= " - " if $a->{comment};
+        $a->{comment} .= $1;
+    }
+
+    # Extract common subalbum strings
+    if ($a->{album} =~ s{[\s\-]+((The\s)?Original (Motion Picture|Movie) Sound\s?Track)}{}i) {
         $a->{subalbum} .= " - " if $a->{subalbum};
         $a->{subalbum} .= $1;
     }
 
-    # Remove quotes, translate slashes
+    # Extract subalbum if in ()'s or []'s
+    while ($a->{album} =~ s{\s*[\(\[](.+?)[\)\]]\s*}{}g) {
+        $a->{subalbum} .= " - " if $a->{subalbum};
+        $a->{subalbum} .= $1;
+    }
+
+    # Trim, Remove quotes, translate slashes
     foreach my $attr (qw/album subalbum artist composer title subtitle/) {
-        $a->{$attr} =~ s{^''(.+?)''$}{$1};    # Remove ''double single'' quotes
-        $a->{$attr} =~ s{^'(.+?)'$}{$1};      # Remove single quotes
-        $a->{$attr} =~ s{^"(.+?)"$}{$1};      # Remove double quotes
-        $a->{$attr} =~ y{/}{-};               # Might be used in a filename
+        $a->{$attr} =~ s{^[\s\-]*(.+?)[\s\-]*$}{$1};   # Trim leading and trailing spaces and dashes
+        $a->{$attr} =~ s{^''(.+?)''$}{$1};             # Remove ''double single'' quotes
+        $a->{$attr} =~ s{^'(.+?)'$}{$1};               # Remove single quotes
+        $a->{$attr} =~ s{^"(.+?)"$}{$1};               # Remove double quotes
+        $a->{$attr} =~ y{/}{-};                        # Might be used in a filename
     }
 
     # If the album begins with the artist and a delimiter, remove it
@@ -457,16 +584,16 @@ sub common_munge {
     return $a;
 }
 
+# Fix  dumb things in my library
 sub dumb_stuff {
     my $a = shift;
 
-    # Fix  dumb things in my library
     $a->{artist} =~ y{_}{&};                         # Underscore in artist is usually the ampersand
     $a->{artist} =~ s{BON JOVI}{Bon Jovi};           # Fix case
+    $a->{artist} =~ s{Lady GaGa}{Lady Gaga};         # Fix case
     $a->{artist} =~ s{Mettallica}{Metallica};        # Fix spelling
-    $a->{artist} =~ s{Jeff Beck栀}{Jeff Beck};        # Fix trailing asian character
-    $a->{artist} =~ s{Jeff Beck爀}{Jeff Beck};        # Fix trailing asian character
-    $a->{artist} =~ s{Jeff Beck最啕}{Jeff Beck};       # Fix trailing asian characters
+    $a->{artist} =~ s{John Micheal}{John Michael};   # Fix spelling
+    $a->{artist} =~ s{Jeff Beck.*}{Jeff Beck};       # Fix trailing messed up characters for all
     $a->{title}  =~ s{(J)ig\s*\-\s*Saw}{$1igsaw}ig;  # Jigsaw is not hyphenated
     $a->{title}  =~ s{\`}{'}g;                       # Reverse tic is usually forward apostrophe
     $a->{title}  =~ s{\b(d)ont'}{$1on't}ig;          # Dont' to Don't
@@ -477,7 +604,60 @@ sub dumb_stuff {
     if ($a->{album} =~ m{Les Misérables}i) {
         $a->{artist}   = "Alain Boublil";
         $a->{composer} = "Claude‐Michel Schönberg";
+        $a->{year}     = 1986;
     }
+
+    if ($a->{artist} =~ m{^Yngwie\s}) {
+        $a->{artist} = "Yngwie Malmsteen";
+    }
+}
+
+# Fix metadata tags to match
+# $a->{newpath} must exist in the hash
+sub fix_tags {
+    my $a = shift;
+
+    # Check that newpath is set
+    if (!$a->{newpath}) {
+        $a->{err} = "Must provide 'newpath' to fix tags";
+        return 0;
+    }
+
+    # Setup tags how we want them
+    my $w = {};                            # w=want
+    $w->{album} = $a->{album};
+    $w->{album} .= " --- $a->{subalbum}" if $a->{subalbum};
+    $w->{artist} = $a->{artist} || $a->{composer};
+    $w->{title}  = $a->{title};
+    $w->{title} .= " --- $a->{subtitle}" if $a->{subtitle};
+    $w->{year}    = $a->{year};
+    $w->{comment} = $a->{comment};
+    $w->{track}   = $a->{track} || q{};    # Don't set "0" as the track number
+    $w->{track} .= "/$a->{tracks}" if $a->{track} && $a->{tracks};
+
+    # Update any changed tags
+    my $tags = {};
+    foreach my $attr (qw/title track artist album comment year/) {
+        if ($w->{$attr} ne $a->{"_$attr"}) {
+            $tags->{$attr} = $w->{$attr};
+        }
+    }
+    if (keys %$tags) {
+        my $mp3 = MP3::Tag->new(
+            $a->{newpath},
+            {   id3v2_unicode  => 1,
+                id3v2_encoding => 'UTF-8',
+                encoding       => 'utf8'
+            }
+        );
+        if (!$mp3) {
+            $a->{err} = "Cannot access tags in $a->{newpath}: $!";
+            return 0;
+        }
+        $mp3->update_tags($tags);
+    }
+
+    return 1;
 }
 
 # Parses a track number as "3" or "3/14", where the latter includes the total tracks
@@ -486,7 +666,10 @@ sub parse_tracks {
     if ($str =~ m{(\d+)/(\d+)}) {
         return (int($1), int($2));
     }
-    return (int($str), 0);
+    if ($str =~ m{^\d+$}) {
+        return (int($str), 0);
+    }
+    return (0, 0);
 }
 
 # Make the filename safe for use on a bash/sh/csh etc shell
