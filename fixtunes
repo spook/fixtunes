@@ -18,6 +18,7 @@ use POSIX qw/strftime/;
 
 my $nfiles  = 0;
 my $ngood   = 0;
+my $nconv   = 0;
 my $nwarns  = 0;
 my $nerrors = 0;
 
@@ -70,7 +71,7 @@ my $t9 = time();
 say $LOGFILE "- end-time: " . strftime('%Y-%m-%d %H-%M-%S', localtime($t9));
 close $LOGFILE;
 
-say "\nDuration: " . ($t9 - $t0) . " seconds";
+say "\nDuration: " . ($t9 - $t0) . " sec";
 exit 0;
 
 # ------- o -------
@@ -79,25 +80,26 @@ sub logit {
     my $a = shift;
 
     say $LOGFILE "# $nfiles";
-    say $LOGFILE "- oldname: ", $a->{path};
+    say $LOGFILE "- oldname: ", $a->{oldpath};
     say $LOGFILE "  newpath: ", $a->{newpath} if $a->{newpath};
     if ($a->{err}) {
         say $LOGFILE "  err:  ", $a->{err};
-        print "\n  File $a->{path}\n";
+        print "\n  File $a->{oldpath}\n";
         print "  WARN $a->{err};\n";
         return;
     }
     foreach my $attr (sort keys %$a) {
         next if $attr eq 'err';
-        next if $attr eq 'newname';
+        next if $attr eq 'newtail';
         next if $attr eq 'newpath';
         next if $attr =~ m{^_};
         say $LOGFILE "  $attr: ", $a->{$attr} // q{};
     }
-    printf " %7d files / %7d OK / %7d warnings / %7d errors\r", $nfiles, $ngood, $nwarns, $nerrors;
+    print "  #$nfiles ok:$ngood cvt:$nconv warn:$nwarns err:$nerrors  \r";
     if ($opts->{verbose}) {
-
-        # TODO...
+        say "";
+        say "  Old: $a->{oldpath}";
+        say "  New: $a->{newpath}";
     }
 }
 
@@ -107,25 +109,25 @@ sub process_file {
     # $_ is the current filename within that directory
     # $File::Find::name is the complete pathname to the file.
     # We have to decode() these to get the correct utf-8 strings
-    my $full = decode('utf8', $File::Find::name);
-    return if -d $full;
+    my $oldpath = decode('utf8', $File::Find::name);
+    return if -d $oldpath;
 
+    # Analyze the file
     ++$nfiles;
     binmode(STDOUT, ':utf8');
-    my $rel = $full;
+    my $rel = $oldpath;
     $rel =~ s{^\Q$srclib\E\/?}{};    # Take off source lib base
-    my $a = FixTunes::analyze($full, $rel);
+    my $a = FixTunes::analyze($oldpath, $rel);
     if ($a->{err}) {
-
-        # Analysis warning
         ++$nwarns;
         logit $a;
         return;
     }
 
     # ***TODO: use FixTunes::build_newpath()
-    my $newpath = "$dstlib/$a->{newname}";
-    my $np_utf8 = encode('UTF-8', $newpath);
+    $a->{newroot} = $dstlib;
+    my $newpath = FixTunes::build_newpath($a);
+    my $np8     = encode('UTF-8', $newpath);
 
     # Just testing...
     if ($opts->{test}) {
@@ -148,12 +150,15 @@ sub process_file {
         return;
     }
 
-    if (!-d $newpath) {
-        my $nd_utf8 = encode('UTF-8', $newdir);
-        make_path($nd_utf8, {error => \my $errs});
+    # Make the destination directory if needed
+    if (!-e $newdir) {
+        my $nd8 = encode('UTF-8', $newdir);
+        make_path($nd8, {error => \my $errs});
         if ($errs && @$errs) {
             ++$nerrors;
             $a->{err} = "Cannot create directory $newdir: " . $errs->[0]{$newdir};
+            logit $a;
+            return;
         }
     }
 
@@ -161,7 +166,18 @@ sub process_file {
     #***TODO: Check if it already exists ***
     #***TODO: move() instead if -m and not -c
     #***TODO: convert if not MP3 to do the copy, add $nconvert counter
-    if (copy($full, $np_utf8)) {
+    my $suf = $a->{suffix};
+    if ($opts->{convert} && $suf !~ m{mp3}i) {
+        $a->{newpath} =~ s{\.\Q$suf\E$}{.mp3};
+        $a->{err} = FixTunes::convert_file($a->{oldpath}, $a->{newpath});
+        if ($a->{err}) {
+            ++$nerrors;
+            logit $a;
+            return;
+        }
+        ++$ngood;
+    }
+    elsif (copy($oldpath, $np8)) {
         ++$ngood;
 
         # Set tags ***TODO***
@@ -174,8 +190,6 @@ sub process_file {
     }
 
     logit $a;
-    printf "  %7d files / %7d OK / %7d warnings / %7d errors\r", $nfiles, $ngood, $nwarns, $nerrors;
-
 }
 
 __END__

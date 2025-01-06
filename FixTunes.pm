@@ -1,7 +1,8 @@
 #!/usr/bin/perl -w
 use strict;
 use utf8;
-use open qw(:utf8);
+use open   qw/:utf8/;
+use Encode qw/decode encode/;
 use File::Basename;
 use MP3::Tag;
 
@@ -44,11 +45,11 @@ print "Track    = <$a->{track}>\n";
 print "Tracks   = <$a->{tracks}>\n";
 print "YTID     = <$a->{ytid}>\n";
 
-if ($fnam eq $a->{newname}) {
+if ($fnam eq $a->{newtail}) {
     print "No name change\n";
 }
 else {
-    print "Would rename\n" . "  from '$fnam'\n" . "    to '$a->{newname}'\n";
+    print "Would rename\n" . "  from '$fnam'\n" . "    to '$a->{newtail}'\n";
 }
 exit 0;
 
@@ -61,11 +62,14 @@ BEGIN {
     const our @SUFS => qw/mp3 m4a ogg wav/;
     const our @ATTRS => qw/
         err
-        path
+        oldpath
+        oldtail
+        oldbase
         album
         artist
         comment
         composer
+        genre
         sequence
         subalbum
         subtitle
@@ -79,30 +83,35 @@ BEGIN {
 }
 
 sub analyze {
-    my $full = shift;
-    my $path = shift;
+    my $oldpath   = shift;    # Full path to file, eg /home/alice/Music/Motörhead/1916.mp3
+    my $oldtail   = shift;    # Portion relative to the library, eg Motörhead/1916.mp3
+    my ($oldbase) = File::Basename::fileparse($oldtail);
 
     # Partial analysis
-    my $f = analyze_fnam($path);
-    my $m = analyze_metadata($full);
-    if ($f->{err} || $m->{err}) {
-        my ($base) = ::fileparse($path);
-        return {
-            err     => "Unrecognized",
-            newname => "Unrecognized/$base"
-        };
-    }
+    my $f = analyze_fnam($oldtail);
+    my $m = analyze_metadata($oldpath);
+
+    return {
+        err     => "Unrecognized",
+        oldpath => $oldpath,
+        oldtail => $oldtail,
+        oldbase => $oldbase,
+        newtail => "Unrecognized/$oldbase",
+        newbase => $oldbase,
+        }
+        if $f->{err} || $m->{err};
 
     # Merge the partial analyses
-    my $d = {    # d = defaults
-        artist => 'Unknown',
-        album  => '--No-Album--',
-        title  => '--No-Title--',
-        year   => 0,
+    my $d = {    # d = numeric defaults
         track  => 0,
         tracks => 0,
+        year   => 0,
     };
-    my $a = {};
+    my $a = {
+        oldpath => $oldpath,
+        oldtail => $oldtail,
+        oldbase => $oldbase,
+    };
     foreach my $attr (@FixTunes::ATTRS) {
         $a->{$attr} = $m->{$attr} || $f->{$attr} || $d->{$attr} // q{};
     }
@@ -113,23 +122,26 @@ sub analyze {
     # Build new name with this format: A/B (Y)/A - T (S).x
     # *** TEMP - this doesn't belong here, should be in the caller,
     #   using some pattern string to construct it
-    my $newname = $a->{artist};
-    $newname .= '/';
-    $newname .= $a->{album};
-    $newname .= " ($a->{year})" if $a->{year};
-    $newname .= '/';
-    $newname .= $a->{artist};
-    $newname .= " - ";
-    $newname .= $a->{title};
-    $newname .= " ($a->{subtitle})" if $a->{subtitle};
-    $newname .= '.' . $a->{suffix};
-    $a->{newname} = $newname;
+    my $newbase = $a->{artist};
+    $newbase .= " - ";
+    $newbase .= $a->{title};
+    $newbase .= " ($a->{subtitle})" if $a->{subtitle};
+    $newbase .= '.' . $a->{suffix};
+    $a->{newbase} = $newbase;
+
+    my $newtail = $a->{artist};
+    $newtail .= '/';
+    $newtail .= $a->{album};
+    $newtail .= " ($a->{year})" if $a->{year};
+    $newtail .= '/';
+    $newtail .= $newbase;
+    $a->{newtail} = $newtail;
 
     return $a;
 }
 
 sub analyze_fnam {
-    my $path     = shift;   # $path is relative to the source library
+    my $tail     = shift;    # $tail is relative to the source library
     my $err      = q{};
     my $doubt    = q{};
     my $suf      = q{};
@@ -143,7 +155,7 @@ sub analyze_fnam {
     my $year     = 0;
 
     # Split the path
-    my ($fnam, $dirz) = ::fileparse($path);    # Suffix handled specially below
+    my ($fnam, $dirz) = ::fileparse($tail);    # Suffix handled specially below
     $dirz = q{} if $dirz eq "./";
     my @dirs = split('/', $dirz);
 
@@ -311,11 +323,12 @@ sub analyze_fnam {
     # Cleanups
     my $f = {
         err      => $err,
-        path     => $path,
+        path     => $tail,
         album    => $album,
         artist   => $artist,
         comment  => q{},
         composer => q{},
+        genre    => q{},
         sequence => $seq,
         subalbum => q{},
         subtitle => $subtitle,
@@ -344,7 +357,7 @@ sub analyze_fnam {
     $out .= ".$f->{suffix}";
 
     # Return results
-    $f->{newname} = $out;
+    $f->{newtail} = $out;    #*** TEMP for testing
     return $f;
 }
 
@@ -385,7 +398,7 @@ sub analyze_metadata {
     #   so we can tell if they're changed, and we need to update the tag.
     my $m = {
         err      => q{},
-        path     => $path,
+        oldpath  => $path,
         _album   => $album,
         _artist  => $artist,
         _comment => $comment,
@@ -412,7 +425,7 @@ sub analyze_metadata {
     return $m;
 }
 
-# Build the newpath given a template.
+# Returns the newpath (and sets it in %a) given a template.
 # Default template is %R/%a/%l%Y/%a - %t.%e
 #
 #     % => literal '%'
@@ -430,9 +443,18 @@ sub analyze_metadata {
 sub build_newpath {
     my $a        = shift;
     my $template = shift || '%R/%a/%l%Y/%a - %t.%e';
-    my $newpath  = $template;
+    my $defaults = shift
+        || {
+        artist => '--Unknown--',
+        album  => '--No-Album--',
+        genre  => '',
+        title  => '--Untitled--',
+        track  => 0,
+        tracks => 0,
+        year   => 0,
+        };
 
-    # If any of the values have %-escapes in them,
+    # If any of the *values* have %-escapes in them,
     # we must prevent these replacement values from
     # getting altered themselves.
     # We do this by double-%-ing them; which will get
@@ -446,7 +468,6 @@ sub build_newpath {
     my $track   = $a->{track};
     my $suffix  = $a->{suffix};
     my $newroot = $a->{newroot};
-
     $title   =~ s{\%}{\%\%}g;
     $artist  =~ s{\%}{\%\%}g;
     $album   =~ s{\%}{\%\%}g;
@@ -457,19 +478,19 @@ sub build_newpath {
     $suffix  =~ s{\%}{\%\%}g;
     $newroot =~ s{\%}{\%\%}g;
 
-    # Token replacements
-    $newpath =~ s{\%t} {$title}g;
-    $newpath =~ s{\%a} {$artist}g;
-    $newpath =~ s{\%l} {$album}g;
-    $newpath =~ s{\%y} {$year}g;
-    $newpath =~ s{\%Y} { \($year\)}g
-        if $year;
-    $newpath =~ s{\%g} {$genre}g;
-    $newpath =~ s{\%c} {$comment}g;
-    $newpath =~ s{\%n} {$track}g;
-    $newpath =~ s{\%e} {$suffix}g;
-    $newpath =~ s{\%R} {$newroot}g;
-    $newpath =~ s{\%\%}{\%}g;              # Must do this last
+    # Do token replacements in the template
+    my $newpath = $template;
+    $newpath =~ s{\%t}{$title}g;
+    $newpath =~ s{\%a}{$artist}g;
+    $newpath =~ s{\%l}{$album}g;
+    $year ? $newpath =~ s{\%y}{$year}g      : $newpath =~ s{\%y}{0000}g;
+    $year ? $newpath =~ s{\%Y}{ \($year\)}g : $newpath =~ s{\%Y}{}g;
+    $newpath =~ s{\%g}{$genre}g;
+    $newpath =~ s{\%c}{$comment}g;
+    $newpath =~ s{\%n}{$track}g;
+    $newpath =~ s{\%e}{$suffix}g;
+    $newpath =~ s{\%R}{$newroot}g;
+    $newpath =~ s{\%\%}{\%}g;        # Must do this last
 
     # Done
     $a->{newpath} = $newpath;
@@ -534,7 +555,7 @@ sub common_munge {
     # These are exceptions to the format, they're not caught here
     #   .32VD-1122.Japan
     #   [Japan 1st Press,32DP 453,CBS-SONY Inc)
-    if ($a->{album} =~ s{\s(\[(19|20)\d\d\s+\w+(\s+[\w\d\-]+)+\]\s+\w+)}{}i) {
+    if ($a->{album} =~ s{\s(\[(18|19|20)\d\d\s+\w+(\s+[\w\d\-]+)+\]\s+\w+)}{}i) {
         $a->{comment} .= " - " if $a->{comment};
         $a->{comment} .= $1;
     }
@@ -574,6 +595,10 @@ sub common_munge {
         $a->{title} =~ s{\.$suf$}{}i;
     }
 
+    # If the year is prior to 1857, it's bogus
+    $a->{year} = 0
+        if $a->{year} && $a->{year} < 1857;
+
     # YTID in comment?  Copy it but leave it there
     if (  !$a->{ytid}
         && $a->{comment} =~ m{\b([a-zA-Z0-9_-]{11})\b}i)
@@ -582,6 +607,42 @@ sub common_munge {
     }
 
     return $a;
+}
+
+sub copy_file {
+}
+
+# Convert an audio file using ffmpeg, including metadata tags.
+# Returns the error if any:  '' on success, else the error string
+sub convert_file {
+    my $src = shift;
+    my $dst = shift;
+    return "Only conversions to .mp3 are supported"
+        unless $dst =~ m{\.mp3$}i;
+
+    # Encode UTF-8 for the shell & file system
+    my $src8 = Encode::encode('UTF-8', $src);
+    my $dst8 = Encode::encode('UTF-8', $dst);
+
+    # Do the copy-conversion (original file is left as-is)
+    my $cmd
+        = "ffmpeg " 
+        . " -i " . shell_safe_filename($src8)
+        . " -c:a libmp3lame -q:a 1 -ar 44100 -map_metadata 0 -map_metadata 0:s:0 -id3v2_version 3"
+        . " -vn -y " . shell_safe_filename($dst8);
+    my $out = qx($cmd 2>&1);
+    if ($? == -1) {
+        return "Cannot execute `$cmd`: $!\n";
+    }
+    elsif ($? & 127) {
+        return sprintf "Conversion `%s`died with signal %d %s coredump\n",
+            $cmd, ($? & 127), ($? & 128) ? 'with' : 'without';
+    }
+    elsif ($? >> 8) {
+        return sprintf "Conversion `%s` has xstat %d\n", $cmd, $? >> 8;
+    }
+
+    return q{};
 }
 
 # Fix  dumb things in my library
@@ -674,7 +735,7 @@ sub parse_tracks {
 
 # Make the filename safe for use on a bash/sh/csh etc shell
 sub shell_safe_filename {
-    my $fnam = shift;
+    my $fnam = shift || q{};
     $fnam =~ s{'}{'"'"'}mg;    # Ugly but works
     return "'$fnam'";
 }
