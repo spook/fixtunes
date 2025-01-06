@@ -4,6 +4,7 @@ use utf8;
 use open   qw/:utf8/;
 use Encode qw/decode encode/;
 use File::Basename;
+use File::Copy;
 use MP3::Tag;
 
 # TODO List:
@@ -646,8 +647,8 @@ sub convert_file {
 sub copy_file {
     my $oldpath  = shift; # Would be already encoded
     my $newpath  = shift;
-    my $newpath8 = encode('UTF-8', $newpath);
-    if (!copy($oldpath, $newpath8)) {
+    my $newpath8 = Encode::encode('UTF-8', $newpath);
+    if (!File::Copy::copy($oldpath, $newpath8)) {
         return "Cannot copy file: $!";
     }
     return q{};
@@ -749,7 +750,8 @@ sub shell_safe_filename {
 sub title_case {
     my $str = shift;
     my @words = split /\s+/, $str;
-    
+    return q{} unless @words;
+
     # Title-case first and last words only if not already mixed-case or all upper-case
     $words[0]  = $_ eq lc($_) ? ucfirst(lc($words[0]))  : $words[0];
     $words[-1] = $_ eq lc($_) ? ucfirst(lc($words[-1])) : $words[-1];
