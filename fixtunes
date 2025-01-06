@@ -62,6 +62,7 @@ say $LOGFILE "- test-mode:  ", $opts->{test} ? "Yes" : "No";
 say $LOGFILE "- start-time: " . strftime('%Y-%m-%d %H-%M-%S', localtime($t0));
 say $LOGFILE "- src-lib: $srclib";
 say $LOGFILE "- dst-lib: $dstlib";
+say "Log is $logname";
 
 # Process all files
 find(\&process_file, $srclib);
@@ -80,16 +81,19 @@ sub logit {
     my $a = shift;
 
     say $LOGFILE "# $nfiles";
-    say $LOGFILE "- oldname: ", $a->{oldpath};
+    say $LOGFILE "- oldpath: ", $a->{oldpath};
     say $LOGFILE "  newpath: ", $a->{newpath} if $a->{newpath};
     if ($a->{err}) {
         say $LOGFILE "  err:  ", $a->{err};
-        print "\n  File $a->{oldpath}\n";
-        print "  WARN $a->{err};\n";
+        print "\n  Old: $a->{oldpath}\n";
+        print "  New: $a->{newpath}\n" if $a->{newpath};
+        print "  WARN $a->{err}\n";
         return;
     }
     foreach my $attr (sort keys %$a) {
         next if $attr eq 'err';
+        next if $attr eq 'oldpath';
+        next if $attr eq 'oldtail';
         next if $attr eq 'newtail';
         next if $attr eq 'newpath';
         next if $attr =~ m{^_};
@@ -115,19 +119,18 @@ sub process_file {
     # Analyze the file
     ++$nfiles;
     binmode(STDOUT, ':utf8');
-    my $rel = $oldpath;
-    $rel =~ s{^\Q$srclib\E\/?}{};    # Take off source lib base
-    my $a = FixTunes::analyze($oldpath, $rel);
+    my $oldtail = $oldpath;
+    $oldtail =~ s{^\Q$srclib\E\/?}{};    # Take off source lib base
+    my $a = FixTunes::analyze($oldpath, $oldtail);
     if ($a->{err}) {
         ++$nwarns;
         logit $a;
         return;
     }
 
-    # ***TODO: use FixTunes::build_newpath()
+    # Construct the new path per a template (TODO: get the template)
     $a->{newroot} = $dstlib;
     my $newpath = FixTunes::build_newpath($a);
-    my $np8     = encode('UTF-8', $newpath);
 
     # Just testing...
     if ($opts->{test}) {
@@ -165,7 +168,6 @@ sub process_file {
     # Move/copy/convert file
     #***TODO: Check if it already exists ***
     #***TODO: move() instead if -m and not -c
-    #***TODO: convert if not MP3 to do the copy, add $nconvert counter
     my $suf = $a->{suffix};
     if ($opts->{convert} && $suf !~ m{mp3}i) {
         $a->{newpath} =~ s{\.\Q$suf\E$}{.mp3};
@@ -176,19 +178,28 @@ sub process_file {
             return;
         }
         ++$ngood;
-    }
-    elsif (copy($oldpath, $np8)) {
-        ++$ngood;
-
-        # Set tags ***TODO***
+        ++$nconv;
     }
     else {
-        ++$nerrors;
-        $a->{err} = "Cannot copy file: $!";
+        my $np8 = encode('UTF-8', $newpath);
+        if (!copy($oldpath, $np8)) {
+            ++$nerrors;
+            $a->{err} = "Cannot copy file: $!";
+            logit $a;
+            return;
+        }
+        ++$ngood;
+
+    }
+
+    # Set tags
+    my $err = FixTunes::set_tags($a);
+    if ($err) {
         logit $a;
         return;
     }
 
+    # Done
     logit $a;
 }
 

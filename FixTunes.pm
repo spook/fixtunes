@@ -62,6 +62,13 @@ BEGIN {
     const our @SUFS => qw/mp3 m4a ogg wav/;
     const our @ATTRS => qw/
         err
+        _album
+        _artist
+        _comment
+        _genre
+        _title
+        _track
+        _year
         oldpath
         oldtail
         oldbase
@@ -90,7 +97,6 @@ sub analyze {
     # Partial analysis
     my $f = analyze_fnam($oldtail);
     my $m = analyze_metadata($oldpath);
-
     return {
         err     => "Unrecognized",
         oldpath => $oldpath,
@@ -365,14 +371,10 @@ sub analyze_fnam {
 sub analyze_metadata {
     my $path   = shift;
     my $tracks = 0;
-    my $mp3    = MP3::Tag->new(
-        $path,
-        {   id3v2_unicode  => 1,
-            id3v2_encoding => 'UTF-8',
-            encoding       => 'utf8'
-        }
-    );
+    my $mp3    = MP3::Tag->new($path);
     return {err => "Cannot probe metadata: $?"} unless $mp3;
+    $mp3->config(autoinfo => "ParseData", "ID3v2", "ID3v1", "LastResort")
+        ; # Default: ParseData, ID3v2, ID3v1, ImageExifTool, CDDB_File, Inf, Cue, ImageSize, filename, LastResort
     my ($title, $track, $artist, $album, $comment, $year, $genre) = $mp3->autoinfo();
     my $oldtrack = $track;
     ($track, $tracks) = parse_tracks($track) if $track;
@@ -600,6 +602,9 @@ sub common_munge {
         if $a->{year} && $a->{year} < 1857;
 
     # YTID in comment?  Copy it but leave it there
+    #   ***TODO: Reconcile with format m{YTID:\s$a->{ytid}\s};
+    #   Also, GUIDs incorrectly match: {18e62602-2687-450a-8222-6fa9cf756a58}
+    #     results in: YTID: -2687-450a-  {18e62602-2687-450a-8222-6fa9cf756a58}
     if (  !$a->{ytid}
         && $a->{comment} =~ m{\b([a-zA-Z0-9_-]{11})\b}i)
     {
@@ -607,9 +612,6 @@ sub common_munge {
     }
 
     return $a;
-}
-
-sub copy_file {
 }
 
 # Convert an audio file using ffmpeg, including metadata tags.
@@ -626,10 +628,11 @@ sub convert_file {
 
     # Do the copy-conversion (original file is left as-is)
     my $cmd
-        = "ffmpeg " 
-        . " -i " . shell_safe_filename($src8)
+        = "ffmpeg " . " -i "
+        . shell_safe_filename($src8)
         . " -c:a libmp3lame -q:a 1 -ar 44100 -map_metadata 0 -map_metadata 0:s:0 -id3v2_version 3"
-        . " -vn -y " . shell_safe_filename($dst8);
+        . " -vn -y "
+        . shell_safe_filename($dst8);
     my $out = qx($cmd 2>&1);
     if ($? == -1) {
         return "Cannot execute `$cmd`: $!\n";
@@ -643,6 +646,11 @@ sub convert_file {
     }
 
     return q{};
+}
+
+sub copy_file {
+
+    # ***TODO***
 }
 
 # Fix  dumb things in my library
@@ -673,54 +681,6 @@ sub dumb_stuff {
     }
 }
 
-# Fix metadata tags to match
-# $a->{newpath} must exist in the hash
-sub fix_tags {
-    my $a = shift;
-
-    # Check that newpath is set
-    if (!$a->{newpath}) {
-        $a->{err} = "Must provide 'newpath' to fix tags";
-        return 0;
-    }
-
-    # Setup tags how we want them
-    my $w = {};                            # w=want
-    $w->{album} = $a->{album};
-    $w->{album} .= " --- $a->{subalbum}" if $a->{subalbum};
-    $w->{artist} = $a->{artist} || $a->{composer};
-    $w->{title}  = $a->{title};
-    $w->{title} .= " --- $a->{subtitle}" if $a->{subtitle};
-    $w->{year}    = $a->{year};
-    $w->{comment} = $a->{comment};
-    $w->{track}   = $a->{track} || q{};    # Don't set "0" as the track number
-    $w->{track} .= "/$a->{tracks}" if $a->{track} && $a->{tracks};
-
-    # Update any changed tags
-    my $tags = {};
-    foreach my $attr (qw/title track artist album comment year/) {
-        if ($w->{$attr} ne $a->{"_$attr"}) {
-            $tags->{$attr} = $w->{$attr};
-        }
-    }
-    if (keys %$tags) {
-        my $mp3 = MP3::Tag->new(
-            $a->{newpath},
-            {   id3v2_unicode  => 1,
-                id3v2_encoding => 'UTF-8',
-                encoding       => 'utf8'
-            }
-        );
-        if (!$mp3) {
-            $a->{err} = "Cannot access tags in $a->{newpath}: $!";
-            return 0;
-        }
-        $mp3->update_tags($tags);
-    }
-
-    return 1;
-}
-
 # Parses a track number as "3" or "3/14", where the latter includes the total tracks
 sub parse_tracks {
     my $str = shift;
@@ -731,6 +691,51 @@ sub parse_tracks {
         return (int($str), 0);
     }
     return (0, 0);
+}
+
+# Set metadata tags to match
+#   $a->{newpath} must exist in the hash
+#   Sets and returns $a->{err}, blank/false on success
+sub set_tags {
+    my $a = shift;
+
+    # Check that newpath is set
+    return $a->{err} = "Must provide 'newpath' to fix tags"
+        if !$a->{newpath};
+
+    # Setup tags how we want them
+    my $w = {};
+    $w->{album} = $a->{album};
+    $w->{album} .= " --- $a->{subalbum}" if $a->{subalbum};
+    $w->{artist} = $a->{artist} || $a->{composer};
+    $w->{title}  = $a->{title};
+    $w->{title} .= " --- $a->{subtitle}" if $a->{subtitle};
+    $w->{year}    = $a->{year} || q{};                  # Don't set "0" as year
+    $w->{genre}   = $a->{genre};
+    $w->{comment} = $a->{comment};
+    $w->{comment} = "YTID: $a->{ytid}  $a->{comment}"
+        if $a->{ytid} && $a->{comment} !~ m{YTID:\s$a->{ytid}\s};
+    $w->{track} = $a->{track} || q{};                   # Don't set "0" as the track number
+    $w->{track} .= "/$a->{tracks}" if $a->{track} && $a->{tracks};
+
+    # Update any changed tags
+    my $tags = {};
+    foreach my $attr (qw/album artist comment genre title track year/) {
+        if ($w->{$attr} ne $a->{"_$attr"}) {
+            $tags->{$attr} = $w->{$attr};
+        }
+    }
+    if (keys %$tags) {
+        my $newpath8 = Encode::encode('UTF-8', $a->{newpath});
+        my $mp3      = MP3::Tag->new($newpath8);
+        return $a->{err} = "Cannot open to re-tag" if !$mp3;
+        $mp3->config(write_v24 => 1);
+        return $a->{err} = "Tags not writeable" if !$mp3->can_write();
+        eval {$mp3->update_tags($tags);};
+        return $a->{err} = "Tag update fail: $@" if $@;
+    }
+
+    return q{};
 }
 
 # Make the filename safe for use on a bash/sh/csh etc shell
