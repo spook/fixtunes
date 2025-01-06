@@ -7,11 +7,6 @@ use File::Basename;
 use MP3::Tag;
 
 # TODO List:
-#   Fn to set tags to match $a->{}
-#   Conversion of various types to one type, eg: ogg to mp3
-#     ffmpeg -i $src.ogg -map_metadata 0:s:0 -id3v2_version 3 -write_id3v1 1 $out.mpg
-#   or better:
-#     ffmpeg -n -i $INFILE -c:a libmp3lame -q:a 1 -ar 44100 -map_metadata 0 -map_metadata 0:s:0 -id3v2_version 3 -vn $OUTFILE.mp3
 #   If no info but have a YTID, look it up
 #   If still no info, fingerprint it thru musicbrainz
 #
@@ -445,29 +440,19 @@ sub analyze_metadata {
 sub build_newpath {
     my $a        = shift;
     my $template = shift || '%R/%a/%l%Y/%a - %t.%e';
-    my $defaults = shift
-        || {
-        artist => '--Unknown--',
-        album  => '--No-Album--',
-        genre  => '',
-        title  => '--Untitled--',
-        track  => 0,
-        tracks => 0,
-        year   => 0,
-        };
 
     # If any of the *values* have %-escapes in them,
     # we must prevent these replacement values from
     # getting altered themselves.
     # We do this by double-%-ing them; which will get
     # put back at the last step below.
-    my $title   = $a->{title};
-    my $artist  = $a->{artist};
-    my $album   = $a->{album};
-    my $year    = $a->{year};
-    my $genre   = $a->{genre};
-    my $comment = $a->{comment};
-    my $track   = $a->{track};
+    my $title   = $a->{title}   || '--Untitled--';
+    my $artist  = $a->{artist}  || '--Unknown--';
+    my $album   = $a->{album}   || '--No-Album--';
+    my $year    = $a->{year}    || 0;
+    my $genre   = $a->{genre}   || q{};
+    my $comment = $a->{comment} || q{};
+    my $track   = $a->{track}   || 0;
     my $suffix  = $a->{suffix};
     my $newroot = $a->{newroot};
     $title   =~ s{\%}{\%\%}g;
@@ -505,13 +490,16 @@ sub common_munge {
     my $a = shift;
 
     # Artist - remove "featuring..." etc
-    if ($a->{artist} =~ s{\s+((feat\.?|featuring)\s.+?$)}{}i) {
+    if (($a->{artist} =~ s{\s+((feat\.?|featuring)\s.+?$)}{}i) ||
+        ($a->{artist} =~ s{\s+((with\s)?vocals\sby\s.+?)}{}i)) {
         $a->{comment} .= " - " if $a->{comment};
         $a->{comment} .= $1;
     }
 
-    #  also... TODO
-    #  "With Vocals By..."
+    # Blank out "Unknown Artist"
+    if ($a->{artist} =~ m{^Unknown Artist$}i) {
+      $a->{artist} = q{}; # We'll put in a default later
+    }
 
     # Parse "title (from 'album')"
     if (  !$a->{album}
@@ -610,6 +598,12 @@ sub common_munge {
     {
         $a->{ytid} = $1;
     }
+    
+    # Title-casing
+    $a->{title} = title_case($a->{title});
+    $a->{subtitle} = title_case($a->{subtitle});
+    $a->{album} = title_case($a->{album});
+    $a->{subalbum} = title_case($a->{subalbum});
 
     return $a;
 }
@@ -648,9 +642,15 @@ sub convert_file {
     return q{};
 }
 
+# Copy a file from old to new; returns the error string else q{} on success
 sub copy_file {
-
-    # ***TODO***
+    my $oldpath  = shift; # Would be already encoded
+    my $newpath  = shift;
+    my $newpath8 = encode('UTF-8', $newpath);
+    if (!copy($oldpath, $newpath8)) {
+        return "Cannot copy file: $!";
+    }
+    return q{};
 }
 
 # Fix  dumb things in my library
@@ -743,6 +743,21 @@ sub shell_safe_filename {
     my $fnam = shift || q{};
     $fnam =~ s{'}{'"'"'}mg;    # Ugly but works
     return "'$fnam'";
+}
+
+# Convert a string to Title Case
+sub title_case {
+    my $str = shift;
+    my @words = split /\s+/, $str;
+    
+    # Title-case first and last words only if not already mixed-case or all upper-case
+    $words[0]  = $_ eq lc($_) ? ucfirst(lc($words[0]))  : $words[0];
+    $words[-1] = $_ eq lc($_) ? ucfirst(lc($words[-1])) : $words[-1];
+    
+    return join ' ', map {
+        $_ eq uc($_) ? $_ : 
+        lc($_) =~ /^(the|a|an)$/i ? lc($_) : ucfirst(lc($_))
+    } @words;
 }
 
 1;
