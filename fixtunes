@@ -30,6 +30,7 @@ GetOptions($opts,
             "force|f",
             "help|h",
             "move|m",
+            "number|n",
             "test|t",
             "verbose|v",
     ) or pod2usage(-verbose => 0,
@@ -53,7 +54,7 @@ if (!-e $dstlib) {
 
 # Create logfile
 my $t0 = time();
-my $now = strftime('%Y-%m-%d+%H-%M-%S', localtime($t0));
+my $now = strftime('%Y-%m-%d+%H:%M:%S', localtime($t0));
 my $logname = "./fixtunes-$now.yaml";
 open($LOGFILE, '>', $logname)
     or die "*** Cannot create logfile $logname: $!\n";
@@ -130,18 +131,31 @@ sub process_file {
         return;
     }
 
-    # Construct the new path per a template (TODO: get the template)
+    # Construct the new path per a template (***TODO: get the template from config or cli)
     $a->{newroot} = $dstlib;
     my $newpath = FixTunes::build_newpath($a);
+
+    # Does newpath already exist?  
+    # If so, and numbering (not overwriting), add an increment number
+    if ($opts->{number}) {
+#***TODO:  Need to handle oldsuf/newsuf changes for conversion case***
+      my $i = 1;
+      my $suf = $a->{suffix};
+      my $base = $newpath;
+      $base =~ s{\.$suf$}{};
+      my $np8 = encode('UTF-8', $newpath);
+      while (-e $np8) {
+        $newpath = "$base." . ++$i . ".$suf" ;
+        $np8 = encode('UTF-8', $newpath);
+      }
+      $a->{newpath} = $newpath if $i > 1;
+    }
 
     # Just testing...
     if ($opts->{test}) {
         logit $a;
         return;
     }
-
-    # Does newpath already exist?  If so, and not overwriting, add an increment number
-    #***TODO***
 
     # Get path to final directory , check if it exists
     my $newdir = $newpath;
@@ -214,14 +228,15 @@ fixtunes - Perform mass corrections to an entire music library
  fixtunes [options] SRCLIB NEWLIB
 
  Options:
-  -c    --convert   Convert all to MP3
-  -f    --force     Force removal of old files
-  -h    --help      Show this help
-  -m    --move      Move music files instead of copying them.
-                      This is faster but riskier.  Default is to copy.
-  -t    --test      Run in test mode, show what would happen but don't do it.
-  -v    --verbose   Show more output
-  
+  -c    --convert    Convert all to MP3
+  -f    --force      Force removal of old files
+  -h    --help       Show this help
+  -m    --move       Move music files instead of copying them.
+                       This is faster but riskier.  Default is to copy.
+  -t    --test       Run in test mode, show what would happen but don't do it.
+  -v    --verbose    Show more output
+  -n    --number     Number duplicate result files, default is to overwrite
+
  Arguments:
   SRCLIB  Required.  Path to the music library to be corrected.
           This shold be the top-level directory of the 

@@ -447,9 +447,9 @@ sub build_newpath {
     # getting altered themselves.
     # We do this by double-%-ing them; which will get
     # put back at the last step below.
-    my $title   = $a->{title}   || '--Untitled--';
-    my $artist  = $a->{artist}  || '--Unknown--';
-    my $album   = $a->{album}   || '--No-Album--';
+    my $title   = $a->{title}   || '<Untitled>';
+    my $artist  = $a->{artist}  || '<Unknown>';
+    my $album   = $a->{album}   || '<No-Album>';
     my $year    = $a->{year}    || 0;
     my $genre   = $a->{genre}   || q{};
     my $comment = $a->{comment} || q{};
@@ -498,7 +498,7 @@ sub common_munge {
     }
 
     # Blank out "Unknown Artist"
-    if ($a->{artist} =~ m{^Unknown Artist$}i) {
+    if ($a->{artist} =~ m{^Unknown(\s+Artist)?$}i) {
       $a->{artist} = q{}; # We'll put in a default later
     }
 
