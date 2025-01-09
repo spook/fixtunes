@@ -7,11 +7,24 @@ use File::Basename;
 use File::Copy;
 use MP3::Tag;
 
+#
+#   Converter script to preserve rhythmbox star ratings & playlists
+#
+#   File path naming convention:  I use the following names in
+#   the internal variables/keys to identify parts of a filepath:
+#
+#                                                                                   extension
+#                                                                                           |
+#                                                              +------ Leaf ------------+ +-+
+#                                                              |                        | | |
+#   Path: /home/steve/Tunes/Sinister/The Carnage Ending (2012)/Sinister - Crown Of Thorns.mp3
+#         |                |                                  |                             |
+#         |                +------------ Stem ----------------+----------- Name ------------+
+#         +----- Head -----+---------------------------- Tail ------------------------------+
+#
 # TODO List:
 #   If no info but have a YTID, look it up
 #   If still no info, fingerprint it thru musicbrainz
-#
-#   Converter script to preserve rhythmbox star ratings & playlists
 
 #         ------- Local main for testing -------
 package main;
@@ -29,18 +42,23 @@ my $a = FixTunes::analyze_fnam($fnam);
 die "*** " . $a->{err} . "\n" if $a->{err};
 
 # Show results  *** Use @FixTunes::ATTRS
-print "Album    = <$a->{album}>\n";
-print "Artist   = <$a->{artist}>\n";
-print "Comment  = <$a->{comment}>\n";
-print "Composer = <$a->{composer}>\n";
-print "Subalbum = <$a->{subalbum}>\n";
-print "Subtitle = <$a->{subtitle}>\n";
-print "Suffix   = <$a->{suffix}>\n";
-print "Title    = <$a->{title}>\n";
-print "Track    = <$a->{track}>\n";
-print "Tracks   = <$a->{tracks}>\n";
-print "YTID     = <$a->{ytid}>\n";
+print "Album     = <$a->{album}>\n";
+print "Artist    = <$a->{artist}>\n";
+print "Comment   = <$a->{comment}>\n";
+print "Composer  = <$a->{composer}>\n";
+print "Subalbum  = <$a->{subalbum}>\n";
+print "Subtitle  = <$a->{subtitle}>\n";
+print "Title     = <$a->{title}>\n";
+print "Track     = <$a->{track}>\n";
+print "Tracks    = <$a->{tracks}>\n";
+print "YTID      = <$a->{ytid}>\n";
+print "File Tail = <$a->{oldtail}>\n";
+print "File Name = <$a->{oldname}>\n";
+print "Extension = <$a->{oldextn}>\n";
 
+$a->{newextn} = $a->{oldextn};
+$a->{newhead} = '/somehead';
+$a->{newname} = build_newpath($a);
 if ($fnam eq $a->{newtail}) {
     print "No name change\n";
 }
@@ -55,7 +73,7 @@ package FixTunes;
 use Const::Fast;
 
 BEGIN {
-    const our @SUFS => qw/mp3 m4a ogg wav/;
+    const our @EXTS => qw/mp3 m4a ogg wav/;
     const our @ATTRS => qw/
         err
         _album
@@ -67,7 +85,8 @@ BEGIN {
         _year
         oldpath
         oldtail
-        oldbase
+        oldname
+        oldextn
         album
         artist
         comment
@@ -76,7 +95,6 @@ BEGIN {
         sequence
         subalbum
         subtitle
-        suffix
         title
         track
         tracks
@@ -87,8 +105,8 @@ BEGIN {
 
 sub analyze {
     my $oldpath   = shift;    # Full path to file, eg /home/alice/Music/Motörhead/1916.mp3
-    my $oldtail   = shift;    # Portion relative to the library, eg Motörhead/1916.mp3
-    my ($oldbase) = File::Basename::fileparse($oldtail);
+    my $oldtail   = shift;    # Portion relative to the library head, eg Motörhead/1916.mp3
+    my ($oldname) = File::Basename::fileparse($oldtail);
 
     # Partial analysis
     my $f = analyze_fnam($oldtail);
@@ -97,14 +115,14 @@ sub analyze {
         err     => "Unrecognized",
         oldpath => $oldpath,
         oldtail => $oldtail,
-        oldbase => $oldbase,
-        newtail => "Unrecognized/$oldbase",
-        newbase => $oldbase,
+        oldname => $oldname,
+        newtail => "Unrecognized/$oldname",    #***TEMP
+        newname => $oldname,                   #***TEMP
         }
         if $f->{err} || $m->{err};
 
     # Merge the partial analyses
-    my $d = {    # d = numeric defaults
+    my $d = {                                  # d = numeric defaults
         track  => 0,
         tracks => 0,
         year   => 0,
@@ -112,7 +130,7 @@ sub analyze {
     my $a = {
         oldpath => $oldpath,
         oldtail => $oldtail,
-        oldbase => $oldbase,
+        oldname => $oldname,
     };
     foreach my $attr (@FixTunes::ATTRS) {
         $a->{$attr} = $m->{$attr} || $f->{$attr} || $d->{$attr} // q{};
@@ -124,19 +142,20 @@ sub analyze {
     # Build new name with this format: A/B (Y)/A - T (S).x
     # *** TEMP - this doesn't belong here, should be in the caller,
     #   using some pattern string to construct it
-    my $newbase = $a->{artist};
-    $newbase .= " - ";
-    $newbase .= $a->{title};
-    $newbase .= " ($a->{subtitle})" if $a->{subtitle};
-    $newbase .= '.' . $a->{suffix};
-    $a->{newbase} = $newbase;
+    $a->{newextn} = $a->{oldextn};
+    my $newname = $a->{artist};
+    $newname .= " - ";
+    $newname .= $a->{title};
+    $newname .= " ($a->{subtitle})" if $a->{subtitle};
+    $newname .= '.' . $a->{newextn};
+    $a->{newname} = $newname;
 
     my $newtail = $a->{artist};
     $newtail .= '/';
     $newtail .= $a->{album};
     $newtail .= " ($a->{year})" if $a->{year};
     $newtail .= '/';
-    $newtail .= $newbase;
+    $newtail .= $newname;
     $a->{newtail} = $newtail;
 
     return $a;
@@ -146,7 +165,7 @@ sub analyze_fnam {
     my $tail     = shift;    # $tail is relative to the source library
     my $err      = q{};
     my $doubt    = q{};
-    my $suf      = q{};
+    my $extn     = q{};
     my $artist   = q{};
     my $title    = q{};
     my $subtitle = q{};
@@ -157,9 +176,9 @@ sub analyze_fnam {
     my $year     = 0;
 
     # Split the path
-    my ($fnam, $dirz) = ::fileparse($tail);    # Suffix handled specially below
-    $dirz = q{} if $dirz eq "./";
-    my @dirs = split('/', $dirz);
+    my ($fnam, $stem) = ::fileparse($tail);    # Extension handled specially below
+    $stem = q{} if $stem eq "./";
+    my @dirs = split('/', $stem);
 
     # If a path, it MUST be given relative to the top of the library.
     #   For example, if the full file path is
@@ -206,23 +225,23 @@ sub analyze_fnam {
         }
     }
 
-    # Fixup and extract suffix
-    foreach my $sx (@FixTunes::SUFS) {
+    # Fixup and extract extension
+    foreach my $ex (@FixTunes::EXTS) {
 
-        # Remove multiple suffixes
-        while ($fnam =~ s{\.$sx\.$sx$}{.$sx}i) { }
+        # Remove multiple extensiones
+        while ($fnam =~ s{\.$ex\.$ex$}{.$ex}i) { }
 
-        # Correct the case of the suffix
-        $fnam =~ s{\.$sx$}{.$sx}i;
+        # Correct the case of the extension
+        $fnam =~ s{\.$ex$}{.$ex}i;
 
-        # Is this the suffix used?
-        if ($fnam =~ m{\.$sx$}) {
-            $suf = $sx;
+        # Is this the extension used?
+        if ($fnam =~ m{\.$ex$}) {
+            $extn = $ex;
             last;
         }
     }
 
-    return {err => "No recognized tunes suffix"} unless $suf;
+    return {err => "No recognized tunes extension"} unless $extn;
 
     # Leading sequence number? 3+ digits. Ex: "026 - Abba - Ring Ring.mp3"
     if ($fnam =~ s/^(\d\d\d)(\s?)-\g{-1}//) {$seq = int($1)}
@@ -232,9 +251,9 @@ sub analyze_fnam {
 
     # YouTube ID?  Extract and remove
     my $ytid
-        = $fnam =~ s/\s\[([a-zA-Z0-9_-]{11})\]\.$suf$/.$suf/     ? $1
-        : $fnam =~ s/([^\s])-([a-zA-Z0-9_-]{11})\.$suf$/$1.$suf/ ? $2
-        :                                                          '';
+        = $fnam =~ s/\s\[([a-zA-Z0-9_-]{11})\]\.$extn$/.$extn/     ? $1
+        : $fnam =~ s/([^\s])-([a-zA-Z0-9_-]{11})\.$extn$/$1.$extn/ ? $2
+        :                                                            '';
 
     # Nospace delimiting:
     # if no spaces in the name, but there are underscores and dashes,
@@ -248,7 +267,7 @@ sub analyze_fnam {
     }
 
     # Delimiters
-    my $prefer = "a-t-b";                # Prefer artist-title-album
+    my $prefer = "a-b-t";                # Prefer artist-title-album
     $fnam =~ s{\s_\s}{ - }mg;            # Underscore to space-dash-space
     $fnam =~ s{\s?\|\s?}{ - }mg;         # Pipe to space-dash-space
     $fnam =~ s{\s?\｜\s?}{ - }mg;         # utf-8 vbar to space-dash-space
@@ -260,12 +279,12 @@ sub analyze_fnam {
     while ($fnam =~ s{\s\s}{ }) { };     # Double spaces to single
 
     # Parts
-    my $base = $fnam;
-    $base =~ s{\.$suf}{};                # Remove suffix
+    my $leaf = $fnam;
+    $leaf =~ s{\.$extn}{};               # Remove extension
 
     # (this regex matches a space-dash-space that's NOT inside parenthesis)
     my $re    = qr{\s-(?!(?:[^()]|\([^\)]*\))*\))\s};
-    my @parts = split($re, $base, 3);
+    my @parts = split($re, $leaf, 3);
     if (@parts == 1) {
         $title = $parts[0];
 
@@ -305,7 +324,7 @@ sub analyze_fnam {
     elsif (@parts == 3) {
 
         #<<<
-        # artist - title - album format
+        # artist - album - title format
         # Sometimes, tho, it's title : album - artist
         #   ex: 00 - Ori and the Will of the Wisps： Original Soundtrack (Full Album) - Gareth Coker [eCbyqm9jcBA].mp3.mp3
         #   so we go by the $prefer setting
@@ -317,15 +336,16 @@ sub analyze_fnam {
         }
         else {
             $artist = $parts[0];
-            $title  = $parts[1];
-            $album  = $parts[2];
+            $album  = $parts[1];
+            $title  = $parts[2];
         }
     }
 
     # Cleanups
     my $f = {
         err      => $err,
-        path     => $tail,
+        oldtail  => $tail,
+        oldextn  => $extn,
         album    => $album,
         artist   => $artist,
         comment  => q{},
@@ -334,7 +354,6 @@ sub analyze_fnam {
         sequence => $seq,
         subalbum => q{},
         subtitle => $subtitle,
-        suffix   => $suf,
         title    => $title,
         track    => $track,
         tracks   => 0,
@@ -343,23 +362,7 @@ sub analyze_fnam {
     };
     common_munge($f);
 
-    # Reconstruct name ***TEMP for testing
-    my $out = $f->{artist};
-    if ($f->{title}) {
-        $out .= " - " if $out;
-        $out .= $f->{title};
-    }
-    if ($f->{subtitle}) {
-        $out .= " ($f->{subtitle})";
-    }
-    if ($f->{album}) {
-        $out .= " - " if $out;
-        $out .= $f->{album};
-    }
-    $out .= ".$f->{suffix}";
-
     # Return results
-    $f->{newtail} = $out;    #*** TEMP for testing
     return $f;
 }
 
@@ -375,28 +378,12 @@ sub analyze_metadata {
     my $oldtrack = $track;
     ($track, $tracks) = parse_tracks($track) if $track;
 
-    #    my $ssf = shell_safe_filename($path);
-    #    my @out = qx(ffprobe $ssf 2>&1);
-    #    return {err => "Cannot probe metadata: $?"}
-    #        if $?;
-    #    foreach my $line (@out) {
-    #              $line =~ m{\salbum\s*:\s+(.+?)\s*$}smi    ? $album    = $1
-    #            : $line =~ m{\sartist\s*:\s+(.+?)\s*$}smi   ? $artist   = $1
-    #            : $line =~ m{\scomposer\s*:\s+(.+?)\s*$}smi ? $composer = $1
-    #            : $line =~ m{\sgenre\s*:\s+(.+?)\s*$}smi    ? $genre    = $1
-    #            : $line =~ m{\stitle\s*:\s+(.+?)\s*$}smi    ? $title    = $1
-    #            : $line =~ m{\strack\s*:\s+(.+?)\s*$}smi ? ($track, $tracks) = parse_tracks($1)
-    #            : $line =~ m{\syear\s*:\s+(.+?)\s*$}smi     ? $year     ||= int($1)
-    #            : $line =~ m{\sdate\s*:\s+(.+?)\s*$}smi     ? $year     ||= int($1)
-    #            : $line =~ m{\scomment\s*:\s+([a-zA-Z0-9_-]{11})\s*$}smi ? $ytid = $1
-    #            :                                                          0;
-    #    }
-
     # Fields with underscore are "original" tag values,
     #   so we can tell if they're changed, and we need to update the tag.
     my $m = {
         err      => q{},
         oldpath  => $path,
+        oldextn  => q{},
         _album   => $album,
         _artist  => $artist,
         _comment => $comment,
@@ -412,7 +399,6 @@ sub analyze_metadata {
         sequence => 0,
         subalbum => q{},
         subtitle => q{},
-        suffix   => q{},
         title    => $title,
         track    => $track,
         tracks   => $tracks,
@@ -423,65 +409,85 @@ sub analyze_metadata {
     return $m;
 }
 
-# Returns the newpath (and sets it in %a) given a template.
-# Default template is %R/%a/%l%Y/%a - %t.%e
+# Returns the newpath given a template.
+#   Default template is %R/%a/%l%Y/%a - %t.%e
+#   SHOULD set {newhead} and {newextn} before calling.
 #
 #     % => literal '%'
 #     t => title
+#     i => subtitle
 #     a => artist
+#     A => "artist - " or blank if unknown
 #     l => album
+#     L => "album - " or blank if unknown
+#     b => subalbum
 #     y => year
 #     Y => " (year)" or blank if none
 #     g => genre
 #     c => comment
 #     n => track (just the first number if n/m)
-#     e => suffix without the leading dot
-#     R => Root of library (eg /home/alice/Music)
+#     e => extension without the leading dot eg "mp3"
+#     H => head of library (eg /home/alice/Music)
 #
 sub build_newpath {
     my $a        = shift;
-    my $template = shift || '%R/%a/%l%Y/%a - %t.%e';
+    my $template = shift || '%H/%a/%l%Y/%A%t.%e';
 
     # If any of the *values* have %-escapes in them,
     # we must prevent these replacement values from
     # getting altered themselves.
     # We do this by double-%-ing them; which will get
     # put back at the last step below.
-    my $title   = $a->{title}   || '<Untitled>';
-    my $artist  = $a->{artist}  || '<Unknown>';
-    my $album   = $a->{album}   || '<No-Album>';
-    my $year    = $a->{year}    || 0;
-    my $genre   = $a->{genre}   || q{};
-    my $comment = $a->{comment} || q{};
-    my $track   = $a->{track}   || 0;
-    my $suffix  = $a->{suffix};
-    my $newroot = $a->{newroot};
-    $title   =~ s{\%}{\%\%}g;
-    $artist  =~ s{\%}{\%\%}g;
-    $album   =~ s{\%}{\%\%}g;
-    $year    =~ s{\%}{\%\%}g;
-    $genre   =~ s{\%}{\%\%}g;
-    $comment =~ s{\%}{\%\%}g;
-    $track   =~ s{\%}{\%\%}g;
-    $suffix  =~ s{\%}{\%\%}g;
-    $newroot =~ s{\%}{\%\%}g;
+    my $title    = $a->{title}    || '<Untitled>';
+    my $subtitle = $a->{subtitle} || q{};
+    my $artist   = $a->{artist}   || '<Unknown>';
+    my $album    = $a->{album}    || '<No-Album>';
+    my $subalbum = $a->{subalbum} || q{};
+    my $year     = $a->{year}     || 0;
+    my $genre    = $a->{genre}    || q{};
+    my $comment  = $a->{comment}  || q{};
+    my $track    = $a->{track}    || 0;
+    my $extn     = $a->{newextn} // $a->{oldextn} // '.zzz';    # Can be blank extension
+    my $newhead  = $a->{newhead} || q{SOMEHEAD};
+    $title    =~ s{\%}{\%\%}g;
+    $subtitle =~ s{\%}{\%\%}g;
+    $artist   =~ s{\%}{\%\%}g;
+    $album    =~ s{\%}{\%\%}g;
+    $subalbum =~ s{\%}{\%\%}g;
+    $year     =~ s{\%}{\%\%}g;
+    $genre    =~ s{\%}{\%\%}g;
+    $comment  =~ s{\%}{\%\%}g;
+    $track    =~ s{\%}{\%\%}g;
+    $extn     =~ s{\%}{\%\%}g;
+    $newhead  =~ s{\%}{\%\%}g;
 
     # Do token replacements in the template
     my $newpath = $template;
-    $newpath =~ s{\%t}{$title}g;
-    $newpath =~ s{\%a}{$artist}g;
-    $newpath =~ s{\%l}{$album}g;
+    $newpath                =~ s{\%t}{$title}g;
+    $newpath                =~ s{\%i}{$subtitle}g;
+    $newpath                =~ s{\%a}{$artist}g;
+    $a->{artist} ? $newpath =~ s{\%A}{$artist - }g : $newpath =~ s{\%A}{}g;
+    $newpath                =~ s{\%l}{$album}g;
+    $a->{album} ? $newpath  =~ s{\%L}{$album - }g : $newpath =~ s{\%L}{}g;
+    $newpath                =~ s{\%b}{$subalbum}g;
     $year ? $newpath =~ s{\%y}{$year}g      : $newpath =~ s{\%y}{0000}g;
     $year ? $newpath =~ s{\%Y}{ \($year\)}g : $newpath =~ s{\%Y}{}g;
     $newpath =~ s{\%g}{$genre}g;
     $newpath =~ s{\%c}{$comment}g;
     $newpath =~ s{\%n}{$track}g;
-    $newpath =~ s{\%e}{$suffix}g;
-    $newpath =~ s{\%R}{$newroot}g;
-    $newpath =~ s{\%\%}{\%}g;        # Must do this last
+    $newpath =~ s{\%e}{$extn}g;
+    $newpath =~ s{\%H}{$newhead}g;
+    $newpath =~ s{\%\%}{\%}g;        # Do after all token replacements
+    $newpath =~ s{//}{/}g;           # Fix double slashes
+
+    # Update values
+    $a->{newpath} = $newpath;
+    $a->{newtail} = $newpath;
+    $a->{newtail} = $1 if $template =~ m{\%H} && $newpath =~ m{^\Q$newhead\E/(.+)$};
+    $a->{newname} = $1 if $newpath =~ m{/?([^/]+)$};
+    $a->{newextn} = $1 if $newpath =~ m{\.([^\.]+)$};
 
     # Done
-    $a->{newpath} = $newpath;
     return $newpath;
 }
 
@@ -491,15 +497,16 @@ sub common_munge {
     my $a = shift;
 
     # Artist - remove "featuring..." etc
-    if (($a->{artist} =~ s{\s+((feat\.?|featuring)\s.+?$)}{}i) ||
-        ($a->{artist} =~ s{\s+((with\s)?vocals\sby\s.+?)}{}i)) {
+    if (   ($a->{artist} =~ s{\s+((feat\.?|featuring)\s.+?$)}{}i)
+        || ($a->{artist} =~ s{\s+((with\s)?vocals\sby\s.+?)}{}i))
+    {
         $a->{comment} .= " - " if $a->{comment};
         $a->{comment} .= $1;
     }
 
     # Blank out "Unknown Artist"
     if ($a->{artist} =~ m{^Unknown(\s+Artist)?$}i) {
-      $a->{artist} = q{}; # We'll put in a default later
+        $a->{artist} = q{};    # We'll put in a default later
     }
 
     # Parse "title (from 'album')"
@@ -581,9 +588,9 @@ sub common_munge {
             unless $a->{track};              # Unless we already read the track from the metatag
     }
 
-    # Suffix in title?  If so, remove it
-    foreach my $suf (@FixTunes::SUFS) {
-        $a->{title} =~ s{\.$suf$}{}i;
+    # Extension in title?  If so, remove it
+    foreach my $extn (@FixTunes::EXTS) {
+        $a->{title} =~ s{\.$extn$}{}i;
     }
 
     # If the year is prior to 1857, it's bogus
@@ -599,11 +606,12 @@ sub common_munge {
     {
         $a->{ytid} = $1;
     }
-    
+
     # Title-casing
-    $a->{title} = title_case($a->{title});
+    $a->{artist}   = title_case($a->{artist});
+    $a->{title}    = title_case($a->{title});
     $a->{subtitle} = title_case($a->{subtitle});
-    $a->{album} = title_case($a->{album});
+    $a->{album}    = title_case($a->{album});
     $a->{subalbum} = title_case($a->{subalbum});
 
     return $a;
@@ -645,7 +653,7 @@ sub convert_file {
 
 # Copy a file from old to new; returns the error string else q{} on success
 sub copy_file {
-    my $oldpath  = shift; # Would be already encoded
+    my $oldpath  = shift;                               # Would be already encoded
     my $newpath  = shift;
     my $newpath8 = Encode::encode('UTF-8', $newpath);
     if (!File::Copy::copy($oldpath, $newpath8)) {
@@ -747,19 +755,19 @@ sub shell_safe_filename {
 }
 
 # Convert a string to Title Case
+#   Mostly per Chicago Manual of Style, but it doesn't have a full list of prepositions
 sub title_case {
-    my $str = shift;
+    my $str   = shift;
     my @words = split /\s+/, $str;
     return q{} unless @words;
 
-    # Title-case first and last words only if not already mixed-case or all upper-case
-    $words[0]  = $_ eq lc($_) ? ucfirst(lc($words[0]))  : $words[0];
-    $words[-1] = $_ eq lc($_) ? ucfirst(lc($words[-1])) : $words[-1];
-    
-    return join ' ', map {
-        $_ eq uc($_) ? $_ : 
-        lc($_) =~ /^(the|a|an)$/i ? lc($_) : ucfirst(lc($_))
-    } @words;
+    @words = map {$_ eq uc($_) ? $_ : lc($_) =~ /^(and|but|for|nor|the|a|an|of|on|in|with)$/i ? lc($_) : ucfirst(lc($_))} @words;
+
+    # Title-case first and last words only if lowercase
+    $words[0]  = ucfirst lc $words[0]  if $words[0] eq lc $words[0];
+    $words[-1] = ucfirst lc $words[-1] if $words[-1] eq lc $words[-1];
+
+    return join ' ', @words;
 }
 
 1;

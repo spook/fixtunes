@@ -10,13 +10,13 @@ use FixTunes;
 my $ntests = 0;
 
 my @fnams = (
-    {   test     => "Already ok, should not change",
+    {   test     => "Mostly ok, should just title-case it",
         in       => q{Steve Goodman - City Of New Orleans.mp3},
-        newtail  => q{Steve Goodman - City Of New Orleans.mp3},
+        newname  => q{Steve Goodman - City of New Orleans.mp3},
         err      => q{},
         artist   => "Steve Goodman",
         album    => "",
-        title    => "City Of New Orleans",
+        title    => "City of New Orleans",
         subtitle => "",
         suffix   => "mp3",
         sequence => 0,
@@ -26,7 +26,7 @@ my @fnams = (
     },
     {   test     => "Format A—B (YYYY)/kk.T.x",
         in       => q{ZZ Top—Afterburner (1985)/04.Rough Boy.mp3},
-        newtail  => q{ZZ Top - Rough Boy - Afterburner.mp3},
+        newname  => q{ZZ Top - Afterburner - Rough Boy.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "Afterburner",
@@ -40,7 +40,7 @@ my @fnams = (
     },
     {   test     => "Format A — B (YYYY)/kk.T.x",
         in       => q{ZZ Top — Afterburner (1985)/04.Rough Boy.mp3},
-        newtail  => q{ZZ Top - Rough Boy - Afterburner.mp3},
+        newname  => q{ZZ Top - Afterburner - Rough Boy.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "Afterburner",
@@ -54,7 +54,7 @@ my @fnams = (
     },
     {   test     => "Format A -- B (YYYY)/kk.T.x",
         in       => q{ZZ Top -- Afterburner (1985)/04.Rough Boy.mp3},
-        newtail  => q{ZZ Top - Rough Boy - Afterburner.mp3},
+        newname  => q{ZZ Top - Afterburner - Rough Boy.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "Afterburner",
@@ -68,7 +68,7 @@ my @fnams = (
     },
     {   test     => "Format A--B (YYYY)/kk.T.x",
         in       => q{ZZ Top--Afterburner (1985)/04.Rough Boy.mp3},
-        newtail  => q{ZZ Top - Rough Boy - Afterburner.mp3},
+        newname  => q{ZZ Top - Afterburner - Rough Boy.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "Afterburner",
@@ -82,7 +82,7 @@ my @fnams = (
     },
     {   test     => "Format A - B (YYYY)/kk.T.x",
         in       => q{ZZ Top - Afterburner (1985)/04.Rough Boy.mp3},
-        newtail  => q{ZZ Top - Rough Boy - Afterburner.mp3},
+        newname  => q{ZZ Top - Afterburner - Rough Boy.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "Afterburner",
@@ -97,11 +97,11 @@ my @fnams = (
 
     {   test     => "Format A—B/kk.T.x",
         in       => q{ZZ Top—Afterburner/06.Planet Of Women.mp3.mp3},
-        newtail  => q{ZZ Top - Planet Of Women - Afterburner.mp3},
+        newname  => q{ZZ Top - Afterburner - Planet of Women.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "Afterburner",
-        title    => "Planet Of Women",
+        title    => "Planet of Women",
         subtitle => "",
         suffix   => "mp3",
         sequence => 0,
@@ -111,11 +111,11 @@ my @fnams = (
     },
     {   test     => "Format A — B/kk.T.x",
         in       => q{ZZ Top — Afterburner/06.Planet Of Women.mp3.mp3},
-        newtail  => q{ZZ Top - Planet Of Women - Afterburner.mp3},
+        newname  => q{ZZ Top - Afterburner - Planet of Women.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "Afterburner",
-        title    => "Planet Of Women",
+        title    => "Planet of Women",
         subtitle => "",
         suffix   => "mp3",
         sequence => 0,
@@ -125,11 +125,11 @@ my @fnams = (
     },
     {   test     => "Format A -- B/kk.T.x",
         in       => q{ZZ Top -- Afterburner/06.Planet Of Women.mp3.mp3},
-        newtail  => q{ZZ Top - Planet Of Women - Afterburner.mp3},
+        newname  => q{ZZ Top - Afterburner - Planet of Women.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "Afterburner",
-        title    => "Planet Of Women",
+        title    => "Planet of Women",
         subtitle => "",
         suffix   => "mp3",
         sequence => 0,
@@ -139,11 +139,11 @@ my @fnams = (
     },
     {   test     => "Format A--B/kk.T.x",
         in       => q{ZZ Top--Afterburner/06.Planet Of Women.mp3.mp3},
-        newtail  => q{ZZ Top - Planet Of Women - Afterburner.mp3},
+        newname  => q{ZZ Top - Afterburner - Planet of Women.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "Afterburner",
-        title    => "Planet Of Women",
+        title    => "Planet of Women",
         subtitle => "",
         suffix   => "mp3",
         sequence => 0,
@@ -153,11 +153,11 @@ my @fnams = (
     },
     {   test     => "Format A - B/kk.T.x",
         in       => q{ZZ Top - Afterburner/06.Planet Of Women.mp3.mp3},
-        newtail  => q{ZZ Top - Planet Of Women - Afterburner.mp3},
+        newname  => q{ZZ Top - Afterburner - Planet of Women.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "Afterburner",
-        title    => "Planet Of Women",
+        title    => "Planet of Women",
         subtitle => "",
         suffix   => "mp3",
         sequence => 0,
@@ -168,7 +168,7 @@ my @fnams = (
 
     {   test     => "Format A/T.x",
         in       => q{ZZ Top/She's Got Legs.mp3},
-        newtail  => q{ZZ Top - She's Got Legs.mp3},
+        newname  => q{ZZ Top - She's Got Legs.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "",
@@ -182,7 +182,7 @@ my @fnams = (
     },
     {   test     => "Format A/A - T.x",
         in       => q{ZZ Top/ZZ Top - She's Got Legs.mp3},
-        newtail  => q{ZZ Top - She's Got Legs.mp3},
+        newname  => q{ZZ Top - She's Got Legs.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "",
@@ -196,7 +196,7 @@ my @fnams = (
     },
     {   test     => "Format A/A — T.x",
         in       => q{ZZ Top/ZZ Top — She's Got Legs.mp3},
-        newtail  => q{ZZ Top - She's Got Legs.mp3},
+        newname  => q{ZZ Top - She's Got Legs.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "",
@@ -210,7 +210,7 @@ my @fnams = (
     },
     {   test     => "Format A/A：T.x",
         in       => q{ZZ Top/ZZ Top：She's Got Legs.mp3},
-        newtail  => q{ZZ Top - She's Got Legs.mp3},
+        newname  => q{ZZ Top - She's Got Legs.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "",
@@ -224,7 +224,7 @@ my @fnams = (
     },
     {   test     => "Format A/A： T.x",
         in       => q{ZZ Top/ZZ Top： She's Got Legs.mp3},
-        newtail  => q{ZZ Top - She's Got Legs.mp3},
+        newname  => q{ZZ Top - She's Got Legs.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "",
@@ -238,7 +238,7 @@ my @fnams = (
     },
     {   test     => "Format A/A|T.x",
         in       => q{ZZ Top/ZZ Top|She's Got Legs.mp3},
-        newtail  => q{ZZ Top - She's Got Legs.mp3},
+        newname  => q{ZZ Top - She's Got Legs.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "",
@@ -252,7 +252,7 @@ my @fnams = (
     },
     {   test     => "Format A/A | T.x",
         in       => q{ZZ Top/ZZ Top | She's Got Legs.mp3},
-        newtail  => q{ZZ Top - She's Got Legs.mp3},
+        newname  => q{ZZ Top - She's Got Legs.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "",
@@ -266,7 +266,7 @@ my @fnams = (
     },
     {   test     => "Format A/A｜T.x",                      # utf-8 vbar
         in       => q{ZZ Top/ZZ Top｜She's Got Legs.mp3},
-        newtail  => q{ZZ Top - She's Got Legs.mp3},
+        newname  => q{ZZ Top - She's Got Legs.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "",
@@ -280,7 +280,7 @@ my @fnams = (
     },
     {   test     => "Format A/A ｜ T.x",                      # utf-8 vbar
         in       => q{ZZ Top/ZZ Top ｜ She's Got Legs.mp3},
-        newtail  => q{ZZ Top - She's Got Legs.mp3},
+        newname  => q{ZZ Top - She's Got Legs.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "",
@@ -295,14 +295,14 @@ my @fnams = (
 
 );
 
-my $fnum   = 0;
+my $tnum   = 0;
 my @fields = qw/
-    newtail
+    newname
+    newext
     artist
     album
     title
     subtitle
-    suffix
     sequence
     track
     year
@@ -314,19 +314,22 @@ binmode $builder->output,         ":encoding(utf8)";
 binmode $builder->failure_output, ":encoding(utf8)";
 binmode $builder->todo_output,    ":encoding(utf8)";
 foreach my $t (@fnams) {
-    ++$fnum;
-    my $ret = FixTunes::analyze_fnam($t->{in});
+    ++$tnum;
     my $tag = $t->{test};
+    my $a = FixTunes::analyze_fnam($t->{in});
+    $a->{newhead} = q{};
+    $a->{newextn} = "mp3";
+    FixTunes::build_newpath($a, '%A%L%t.%e');
 
-    is($ret->{err}, $t->{err}, "Path $fnum - errvalue - $tag");
+    is($a->{err}, $t->{err}, "Path $tnum - errvalue - $tag");
     if ($t->{err}) {
 
         # Error expected, so skip the rest of this test
         skip @fields - 1;
     }
     foreach my $f (@fields) {
-        is($ret->{$f}, $t->{$f}, sprintf("Path $fnum - %-8s - $tag", $f));
+        is($a->{$f}, $t->{$f}, sprintf("Path $tnum - %-8s - $tag", $f));
     }
 }
 
-done_testing((@fields + 1) * $fnum);
+done_testing((@fields + 1) * $tnum);
