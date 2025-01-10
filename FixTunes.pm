@@ -595,7 +595,7 @@ sub common_munge {
 
     # If the year is prior to 1857, it's bogus
     $a->{year} = 0
-        if $a->{year} && $a->{year} < 1857;
+        if $a->{year} && "$a->{year}" lt "1857"; # Do string compare on year!
 
     # YTID in comment?  Copy it but leave it there
     #   ***TODO: Reconcile with format m{YTID:\s$a->{ytid}\s};
@@ -687,6 +687,17 @@ sub dumb_stuff {
 
     if ($a->{artist} =~ m{^Yngwie\s}) {
         $a->{artist} = "Yngwie Malmsteen";
+    }
+    
+    # These were tagged backwards
+    if ($a->{album} =~ m{james horner}i
+      && $a->{title} =~ m{perfect storm}i) {
+      my $title = $a->{artist};
+      my $artist = $a->{album};
+      my $album = $a->{title};
+      $a->{artist} = $artist;
+      $a->{album} = $album;
+      $a->{title} = $title;
     }
 }
 
