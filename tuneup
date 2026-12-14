@@ -1,0 +1,1572 @@
+#!/usr/bin/perl
+use v5.36;
+use utf8;
+use open qw/:std :utf8/;
+use FindBin qw/$Bin/;
+use lib $Bin;
+use Encode         qw/decode encode/;
+use Digest::MD5    ();
+use File::Basename qw/fileparse dirname/;
+use File::Copy     qw/copy/;
+use File::Path     qw/make_path/;
+use Getopt::Long   qw/:config no_ignore_case bundling/;
+use HTTP::Tiny;
+use JSON::XS;
+use List::Util qw/max min sum0 first/;
+use MP3::Tag;
+use Pod::Usage;
+use POSIX       qw/strftime/;
+use Time::HiRes qw/time sleep/;
+use URI::Escape qw/uri_escape_utf8 uri_unescape/;
+use TuneUp;
+use FixTunes;
+
+my $HOME  = $ENV{HOME};
+my $MUSIC = $ENV{TUNEUP_MUSIC} // "$HOME/Music";
+my $DB    = "$MUSIC/db";
+my $LIB   = "$MUSIC/library";
+my %SRC   = (
+    "$HOME/Tunes"          => 'Tunes',
+    "$HOME/MusicOld"       => 'Old',
+    "$HOME/NewMedia/tunes" => 'New',
+);
+my $JSON = JSON::XS->new->utf8->canonical;
+
+# Placeholder names that mean "no value"
+my $NONAME
+    = qr/^(?:unknown(?:\s+(?:artist|album))?|<unknown>|<no-album>|<untitled>|no\s+album|none|null|untitled|artist|album|various(?:\s+artists?)?|-+|\?+|youtube|track\s*\d*)$/i;
+MP3::Tag->config(write_v24 => 1);
+my $opts = {};
+
+# Artists whose whole catalog is haunt background music
+my %HAUNT_ARTIST = map {TuneUp::key($_) => 1} (
+    'Midnight Syndicate',
+    'Nox Arcana',
+    'New Echo Productions',
+    'Virgil Franklin',
+    'Gothica',
+    'Erang',
+    'Sonus Haunted',
+    'Haunted Hollow Sounds',
+);
+
+# Title words that make a track a Christmas song
+my $XMAS_TITLE
+    = qr/christmas|xmas|santa|jingle\sbell|sleigh|rudolph|\bnoel\b|silent\snight|o\sholy\snight|deck\sthe\shall|frosty|winter\swonderland|let\sit\ssnow|navidad|little\sdrummer|we\sthree\skings|joy\sto\sthe\sworld|hark\sthe\sherald|o\scome,?\sall\sye|away\sin\sa\smanger|mistletoe|carol\sof\sthe\sbells|nutcracker|good\sking\swenceslas|god\srest\sye/i;
+
+# Album words that make an album a Christmas album
+my $XMAS_ALBUM = qr/christmas|xmas|\bnoel\b|navidad|holiday|yule|santa|sleigh|winter wonderland/i;
+
+# Title words that make a track patriotic
+my $PATRIOT
+    = qr/star.spangled|america\sthe\sbeautiful|god\sbless\samerica|stars\sand\sstripes|yankee\sdoodle|battle\shymn|this\sland\sis\syour\sland|4th\sof\sjuly|fourth\sof\sjuly|independence\sday|grand\sold\sflag|born\sin\sthe\su\.?s\.?a|proud\sto\sbe\san\samerican|anchors\saweigh|marines.?\shymn|caissons|wild\sblue\syonder/i;
+
+# Title words that make a track a Halloween song
+my $HALLOWEEN = qr/halloween|monster mash|spooky|ghostbusters|trick or treat|jack.o.lantern/i;
+
+# Artist keys known to be one act even with "&" or "and" in the name
+my %WHOLE;
+
+# Primary credited artist: the whole name if it is a known act, else the lead name
+sub primary ($a) {
+    return $a if $WHOLE{TuneUp::key($a)};
+    return TuneUp::lead_artist($a);
+}
+
+# Print a timestamped progress line
+sub note (@m) {
+    say STDERR strftime('%H:%M:%S ', localtime), @m;
+}
+
+# Read a JSON-lines file into an array of hashrefs
+sub read_jsonl ($file) {
+    my @r;
+    open(my $fh, '<:raw', $file) or die "*** Cannot read $file: $!\n";
+    while (my $l = <$fh>) {
+        push @r, $JSON->decode($l);
+    }
+    return \@r;
+}
+
+# Write an array of hashrefs as JSON lines, atomically
+sub write_jsonl ($file, $recs) {
+    open(my $fh, '>:raw', "$file.tmp") or die "*** Cannot write $file: $!\n";
+    print $fh $JSON->encode($_), "\n" for @$recs;
+    close $fh;
+    rename "$file.tmp", $file;
+}
+
+# Load a key => JSON-value cache file (append-only JSON lines of [key, value])
+sub load_cache ($file) {
+    my %c;
+    return \%c unless -e $file;
+    open(my $fh, '<:raw', $file) or return \%c;
+    while (my $l = <$fh>) {
+        my $r = eval {$JSON->decode($l)} or next;
+        $c{$r->[0]} = $r->[1];
+    }
+    return \%c;
+}
+
+# Which source library a path belongs to
+sub src_of ($path) {
+    for my $root (keys %SRC) {
+        return $SRC{$root} if index($path, "$root/") == 0;
+    }
+    return 'Other';
+}
+
+# Parse a YAML single-quoted or plain scalar from a fixtunes log line
+sub yaml_scalar ($v) {
+    $v =~ s/^\s+|\s+$//g;
+    if ($v =~ /^'(.*)'$/) {
+        $v = $1;
+        $v =~ s/''/'/g;
+    }
+    return $v;
+}
+
+# Read a Rhythmbox database into {path => {rating, play_count, last_played, first_seen}}
+sub read_rhythmdb ($file, $from = q{}, $to = q{}) {
+    my %r;
+    return \%r unless -e $file;
+    open(my $fh, '<:utf8', $file) or return \%r;
+    local $/ = "</entry>";
+    while (my $e = <$fh>) {
+        next unless $e =~ /<entry type="song">/;
+        my ($loc) = $e =~ m{<location>file://([^<]+)</location>} or next;
+        $loc = decode('UTF-8', uri_unescape($loc));
+        $loc =~ s/&amp;/&/g;
+        $loc =~ s/&apos;/'/g;
+        $loc =~ s/&quot;/"/g;
+        $loc =~ s/&lt;/</g;
+        $loc =~ s/&gt;/>/g;
+        $loc = $to . substr($loc, length $from) if $from && index($loc, $from) == 0;
+        my %v;
+
+        for my $k (qw/rating play-count last-played first-seen/) {
+            $v{$k} = $1 if $e =~ m{<$k>([^<]*)</$k>};
+        }
+        $r{$loc} = \%v;
+    }
+    return \%r;
+}
+
+# Duration string from exiftool ("0:03:20 (approx)" or "12.34 s") to seconds
+sub dur_secs ($d) {
+    $d //= q{};
+    return $1 * 3600 + $2 * 60 + $3 if $d =~ /(\d+):(\d+):(\d+)/;
+    return $1 + 0                   if $d =~ /([\d.]+)\s*s/;
+    return 0;
+}
+
+#
+#  -- catalog: tags, hashes, ratings and old->new links into db/catalog.jsonl --
+#
+
+# Build the catalog from the exiftool dumps, hash file and Rhythmbox databases
+sub cmd_catalog {
+    my $survey = $opts->{survey} or die "*** --survey DIR (exiftool JSON dumps) required\n";
+    my %hash;
+    open(my $hf, '<:utf8', "$DB/hashes.tsv") or die "*** No $DB/hashes.tsv\n";
+    while (<$hf>) {
+        chomp;
+        my ($p, $h, $l) = split /\t/;
+        $hash{$p} = [$h, $l];
+    }
+    note "hashes: " . scalar(keys %hash);
+
+    my $rb_now = read_rhythmdb("$HOME/.local/share/rhythmbox/rhythmdb.xml");
+    my $rb_old = read_rhythmdb("$Bin/old-rhythmdb.xml", "$HOME/Music/", "$HOME/MusicOld/");
+    note "rhythmdb entries: now " . scalar(keys %$rb_now) . ", old " . scalar(keys %$rb_old);
+
+    # Links between copies made by earlier fixtunes runs
+    my %link;
+    for my $log ("$Bin/path-map.yaml", glob("$Bin/fixtunes-2025-02-02*.yaml")) {
+        open(my $fh, '<:utf8', $log) or next;
+        my $old;
+        while (my $l = <$fh>) {
+            if ($l =~ /^- oldpath:\s*(.+)$/) {
+                $old = yaml_scalar($1);
+                $old =~ s{^\Q$HOME\E/Music/}{$HOME/MusicOld/};
+                next;
+            }
+            if ($old && $l =~ /^\s+newpath:\s*(.+)$/) {
+                my $new = yaml_scalar($1);
+                $link{$old} = $new;
+                $old = undef;
+            }
+        }
+    }
+    note "fixtunes links: " . scalar(keys %link);
+
+    my @cat;
+    for my $f (glob("$survey/*.json")) {
+        open(my $fh, '<:raw', $f) or die;
+        local $/;
+        my $d = eval {JSON::XS->new->utf8->decode(<$fh>)};
+        if (!$d) {
+            note "*** cannot parse $f: $@";
+            next;
+        }
+        for my $x (@$d) {
+            my $p = $x->{SourceFile};
+            my $g = $x->{Genre} // q{};
+            $g = q{} if $g =~ /^none$/i;
+            my $popm = $x->{Popularimeter} // q{};
+            my ($pr) = $popm =~ /Rating=(\d+)/;
+            my $rnow = $rb_now->{$p}{rating};
+            my $rold = $rb_old->{$p}{rating};
+            #<<<
+            push @cat, {
+                path     => $p,
+                src      => src_of($p),
+                ext      => lc(($p =~ /\.(\w+)$/)[0] // q{}),
+                artist   => "" . ($x->{Artist}      // q{}),
+                album    => "" . ($x->{Album}       // q{}),
+                title    => "" . ($x->{Title}       // q{}),
+                genre    => "$g",
+                year     => "" . ($x->{Year}        // q{}),
+                track    => "" . ($x->{Track}       // q{}),
+                disc     => "" . ($x->{PartOfSet}   // q{}),
+                comment  => "" . ($x->{Comment}     // q{}),
+                aartist  => "" . ($x->{Band}        // q{}),
+                pub      => "" . ($x->{Publisher}   // q{}),
+                comp     => "" . ($x->{Compilation} // q{}),
+                dur      => dur_secs($x->{Duration}),
+                kbps     => (($x->{AudioBitrate} // q{}) =~ /(\d+)/)[0] // 0,
+                hash     => $hash{$p}[0] // q{},
+                alen     => $hash{$p}[1] // 0,
+                r_now    => $rnow // q{},
+                r_old    => $rold // q{},
+                r_popm   => $pr ? TuneUp::popm_to_stars($pr) : q{},
+                rb       => $rb_now->{$p} // undef,
+                link     => $link{$p} // q{},
+            };
+            #>>>
+        }
+    }
+    write_jsonl("$DB/catalog.jsonl", \@cat);
+    note "catalog: " . scalar(@cat) . " files";
+}
+
+#
+#  -- parse: per-file analysis into db/parsed.jsonl --
+#
+
+# Analyze one catalog record into clean fields
+sub parse_one ($c) {
+    my $p    = $c->{path};
+    my $root = first {index($p, "$_/") == 0} keys %SRC;
+    my $tail = $root ? substr($p, length($root) + 1) : $p;
+    my ($name, $dir) = fileparse($tail);
+    my $f = {};
+    my @d = grep {length} split m{/}, $dir;
+    @d = () if $c->{src} eq q{New} || ($d[0] // q{}) eq q{.};
+    if (@d >= 2) {
+        $f->{artist} = $d[-2];
+        $f->{album}  = $d[-1];
+    }
+    elsif (@d == 1) {
+        ($f->{artist}, $f->{album})
+            = $d[0] =~ /^(.+?)\s+(?:-|--|\x{2014})\s+(.+)$/ ? ($1, $2) : ($d[0], q{});
+    }
+    for my $k (qw/artist album/) {
+        $f->{$k} = TuneUp::clean($f->{$k} // q{});
+        $f->{$k} = q{} if $f->{$k} =~ /^<.*>$|^singles$/i;
+    }
+    $f->{year} = $1 if $f->{album} =~ s/\s*[\(\[]((?:18|19|20)\d\d)[\)\]]\s*$//;
+
+    my $stem = $name;
+    $stem =~ s/(\.(?:mp3|m4a|ogg|wav|flac|wma))+$//i;
+    my ($stem2, $yt_f) = TuneUp::ytid_from_stem($stem);
+    my ($na, $nal, $nt) = TuneUp::parse_name($stem2);
+
+    my $artist = $c->{artist};
+    $artist = q{} if $artist =~ /^(?:unknown(?: artist)?|<unknown>|artist|none|-)$/i;
+    my $va = $artist =~ /^various(?: artists?)?$/i || $c->{aartist} =~ /^various/i ? 1 : 0;
+    $artist = q{} if $artist =~ /^various(?: artists?)?$/i;
+    $artist ||= $c->{aartist} unless $c->{aartist} =~ /^various/i;
+    $artist = q{} if TuneUp::clean($artist) =~ $NONAME || TuneUp::bad_artist($artist);
+    for my $fb ($na, $f->{artist}) {
+        last if length $artist;
+        $artist = $fb // q{};
+        $artist = q{} if TuneUp::clean($artist) =~ $NONAME || TuneUp::bad_artist($artist);
+    }
+    my ($art, $feat1) = TuneUp::split_artist($artist);
+
+    my $title = $c->{title};
+    $title = q{} if $title =~ /^(?:track\s*\d*|untitled|unknown)$/i;
+    $title ||= $nt || $stem2;
+    my ($ti, $sub, $feat2, $tyear) = TuneUp::split_title($title);
+    $feat2 ||= (TuneUp::split_title($nt // q{}))[2];
+
+    my $album = $c->{album};
+    $album = q{} if $album =~ /^(?:unknown(?: album)?|<no-album>|none|-|youtube)$/i;
+    $album ||= $f->{album} || $nal;
+    my $alb = TuneUp::split_album($album);
+    $alb->{album} = q{} if $alb->{album} =~ $NONAME;
+    if (  !length $alb->{album}
+        && length($f->{album} // q{})
+        && $f->{album} !~ $NONAME
+        && $album ne $f->{album})
+    {
+        $alb = TuneUp::split_album($f->{album});
+        $alb->{album} = q{} if $alb->{album} =~ $NONAME;
+    }
+
+    my ($track, $tracks) = (0, 0);
+    if ($c->{track} =~ /^(\d+)(?:\s*\/\s*(\d+))?/) {
+        ($track, $tracks) = (int $1, int($2 // 0));
+    }
+    $track ||= $alb->{track} || 0;
+    my ($disc, $discs) = (0, 0);
+    if ($c->{disc} =~ /^(\d+)(?:\s*\/\s*(\d+))?/) {
+        ($disc, $discs) = (int $1, int($2 // 0));
+    }
+    $disc  ||= $alb->{disc}  || 0;
+    $discs ||= $alb->{discs} || 0;
+    $track  = 0 if $track > 999;
+    $tracks = 0 if $tracks > 999 || $tracks < $track;
+    $disc   = 0 if $disc > 99;
+    $discs  = 0 if $discs > 99;
+
+    my $year
+        = ($c->{year} =~ /\b((?:18|19|20)\d\d)\b/)[0]
+        || $alb->{year}
+        || $tyear
+        || $f->{year}
+        || q{};
+    $year = q{} if $year && ($year < 1857 || $year > 2027);
+
+    my $cm   = TuneUp::parse_comment($c->{comment});
+    my $ytid = $cm->{ytid} || $yt_f || $f->{ytid} || q{};
+    my %kv;
+    for my $pair (@{$cm->{kv}}) {
+        my ($k, $v) = @$pair;
+        $k = 'Featuring' if $k =~ /^feat/i;
+        $k = 'Label'     if $k =~ /^(?:label|publisher)$/i;
+        $k = 'Catalog'   if $k =~ /^cat/i;
+        next if $k =~ /^ytid$/i;
+        $kv{$k} //= $v;
+    }
+    my $feat = join ', ', grep {length} $feat1, $feat2;
+    $kv{Featuring}         //= $feat           if length $feat;
+    $kv{Label}             //= $alb->{label}   if length $alb->{label};
+    $kv{Label}             //= $c->{pub}       if length $c->{pub};
+    $kv{Catalog}           //= $alb->{catalog} if length $alb->{catalog};
+    $kv{'Release-Country'} //= $alb->{country} if length $alb->{country};
+
+    # Les Miserables and the other one-offs fixtunes learned
+    my $d = {
+        artist   => $art,
+        title    => $ti,
+        subtitle => $sub,
+        album    => $alb->{album},
+        composer => q{},
+        year     => $year,
+        genre    => $c->{genre},
+    };
+    eval {FixTunes::dumb_stuff($d)};
+
+    my @gtok = TuneUp::genre_tokens($c->{genre});
+    my %gmap = map {$_ => 1} grep {length} map {TuneUp::map_genre($_)} @gtok;
+
+    # Steve's own ratings only: embedded POPM came blanket-set with downloads
+    my $rating = $c->{r_now} || $c->{r_old} || 0;
+    #<<<
+    return {
+        path     => $p,
+        src      => $c->{src},
+        ext      => $c->{ext},
+        hash     => $c->{hash},
+        alen     => $c->{alen},
+        dur      => $c->{dur},
+        kbps     => $c->{kbps},
+        link     => $c->{link},
+        artist   => TuneUp::clean($d->{artist}),
+        aartist  => ($c->{aartist} =~ /^\Q$c->{artist}\E\s+-\s+/i) ? q{} : ($c->{aartist} =~ /^various/i || TuneUp::bad_artist($c->{aartist}) || TuneUp::clean($c->{aartist}) =~ $NONAME) ? q{} : (TuneUp::split_artist($c->{aartist}))[0],
+        va       => $va || ($c->{comp} =~ /^(?:1|yes|true)$/i ? 1 : 0),
+        title    => TuneUp::title_case(TuneUp::clean($d->{title})),
+        subtitle => TuneUp::title_case(TuneUp::clean($d->{subtitle})),
+        album    => TuneUp::title_case(TuneUp::clean($d->{album})),
+        subalbum => TuneUp::title_case($alb->{subalbum}),
+        year     => $d->{year},
+        track    => $track,
+        tracks   => $tracks,
+        disc     => $disc,
+        discs    => $discs,
+        ytid     => $ytid,
+        kv       => \%kv,
+        text     => $cm->{text},
+        graw     => $c->{genre},
+        gmap     => [sort keys %gmap],
+        rating   => $rating + 0,
+        r_now    => $c->{r_now},
+        rb       => $c->{rb},
+        composer => $d->{composer},
+    };
+    #>>>
+}
+
+# Parse every catalog record
+sub cmd_parse {
+    my $cat = read_jsonl("$DB/catalog.jsonl");
+    my @out;
+    for my $c (@$cat) {
+        my $r = eval {parse_one($c)};
+        if (!$r) {
+            note "*** parse failed for $c->{path}: $@";
+            next;
+        }
+        push @out, $r;
+    }
+    write_jsonl("$DB/parsed.jsonl", \@out);
+    note "parsed: " . scalar(@out);
+}
+
+#
+#  -- lookup: MusicBrainz artist names and genres, YouTube metadata for unknowns --
+#
+
+# GET a MusicBrainz web-service URL, politely, with retries; returns decoded JSON or undef
+my $last_mb = 0;
+my $http = HTTP::Tiny->new(agent => 'fixtunes-tuneup/2.0 ( personal-library-tool )', timeout => 30);
+
+sub mb_get ($url) {
+    for my $try (1 .. 12) {
+        my $wait = 1.1 - (time - $last_mb);
+        sleep $wait if $wait > 0;
+        $last_mb = time;
+        my $res = $http->get($url);
+        if ($res->{success}) {
+            my $d = eval {JSON::XS->new->utf8->decode($res->{content})};
+            return $d if $d && !$d->{error};
+        }
+        sleep($try < 5 ? 1.2 : 3 * $try);
+    }
+    return undef;
+}
+
+# Look up every distinct artist on MusicBrainz; cache in db/mb-artist.jsonl
+sub cmd_lookup {
+    my $recs  = read_jsonl("$DB/parsed.jsonl");
+    my $cfile = "$DB/mb-artist.jsonl";
+    my $cache = load_cache($cfile);
+    my %names;
+    for my $r (@$recs) {
+        for my $a ($r->{artist}, primary($r->{artist}), $r->{aartist}) {
+            next unless length($a // q{});
+            my $k = TuneUp::key($a);
+            next unless length $k;
+            $names{$k}{$a}++;
+        }
+    }
+    my %cnt  = map  {my $k = $_; ($k => sum0(values %{$names{$k}}))} keys %names;
+    my @todo = sort {$cnt{$b} <=> $cnt{$a} || $a cmp $b} grep {!exists $cache->{$_}} keys %names;
+    note "artists: " . scalar(keys %names) . ", to look up: " . scalar(@todo);
+    open(my $out, '>>:raw', $cfile) or die;
+    $out->autoflush(1);
+    my $n = 0;
+    for my $k (@todo) {
+        my ($name) = sort {$names{$k}{$b} <=> $names{$k}{$a}} keys %{$names{$k}};
+        my $q = $name;
+        $q =~ s/(["\\\/!(){}\[\]^~*?:+-])/\\$1/g;
+        my $url = 'https://musicbrainz.org/ws/2/artist?limit=3&fmt=json&query=artist:'
+            . uri_escape_utf8(qq{"$q"});
+        my $d = mb_get($url);
+        my $v = {q => $name};
+        if ($d && $d->{artists} && @{$d->{artists}}) {
+            my ($best) = grep {TuneUp::key($_->{name}) eq $k} @{$d->{artists}};
+            $best //= first {
+                grep {TuneUp::key($_->{name}) eq $k}
+                    @{$_->{aliases} // []}
+            } @{$d->{artists}};
+            my $top = $d->{artists}[0];
+            $best //= $top
+                if ($top->{score} // 0) >= 95
+                && length($k) >= 8
+                && TuneUp::lev(TuneUp::key($top->{name}), $k) <= 2;
+            if ($best) {
+                $v->{name}  = $best->{name};
+                $v->{score} = $best->{score};
+                $v->{id}    = $best->{id};
+                $v->{tags}  = [map {[$_->{name}, $_->{count}]} @{$best->{tags} // []}];
+                $v->{type}  = $best->{type} // q{};
+            }
+        }
+        elsif (!$d) {
+            next;    # retry on a later run
+        }
+        print $out $JSON->encode([$k, $v]), "\n";
+        note "  mb $n/" . scalar(@todo) if ++$n % 200 == 0;
+    }
+    close $out;
+    cmd_ytlookup($recs);
+}
+
+# Look up every distinct artist on the iTunes Search API: canonical name and primary genre
+sub cmd_itlookup {
+    my $recs  = read_jsonl("$DB/parsed.jsonl");
+    my $cfile = "$DB/it-artist.jsonl";
+    my $cache = load_cache($cfile);
+    my %names;
+    for my $r (@$recs) {
+        for my $a ($r->{artist}, TuneUp::lead_artist($r->{artist}), $r->{aartist}) {
+            next unless length($a // q{});
+            my $k = TuneUp::key($a);
+            $names{$k}{$a}++ if length $k;
+        }
+    }
+    my %cnt  = map  {my $k = $_; ($k => sum0(values %{$names{$k}}))} keys %names;
+    my @todo = sort {$cnt{$b} <=> $cnt{$a} || $a cmp $b} grep {!exists $cache->{$_}} keys %names;
+    note "itunes artists to look up: " . scalar(@todo);
+    open(my $out, '>>:raw', $cfile) or die;
+    $out->autoflush(1);
+    my $n = 0;
+    for my $k (@todo) {
+        my ($name) = sort {$names{$k}{$b} <=> $names{$k}{$a}} keys %{$names{$k}};
+        my $url = 'https://itunes.apple.com/search?entity=musicArtist&limit=5&term='
+            . uri_escape_utf8($name);
+        my $d;
+        for my $try (1 .. 5) {
+            sleep 3.2;
+            my $res = $http->get($url);
+            $d = eval {JSON::XS->new->utf8->decode($res->{content})} if $res->{success};
+            last if $d;
+            sleep 20 * $try;
+        }
+        next unless $d;
+        my ($best) = grep {TuneUp::key($_->{artistName} // q{}) eq $k} @{$d->{results} // []};
+        my $v = {q => $name};
+        if ($best) {
+            $v->{name}  = $best->{artistName};
+            $v->{genre} = $best->{primaryGenreName} // q{};
+        }
+        print $out $JSON->encode([$k, $v]), "\n";
+        note "  it $n/" . scalar(@todo) if ++$n % 200 == 0;
+    }
+    close $out;
+}
+
+# Fetch YouTube metadata for tracks that still lack an artist or a title
+sub cmd_ytlookup ($recs = undef) {
+    $recs //= read_jsonl("$DB/parsed.jsonl");
+    my $cfile = "$DB/yt.jsonl";
+    my $cache = load_cache($cfile);
+    my %ids;
+    for my $r (@$recs) {
+        next unless $r->{ytid};
+        next if length($r->{artist}) && length($r->{title});
+        $ids{$r->{ytid}} = 1;
+    }
+    my @todo = grep {!exists $cache->{$_}} sort keys %ids;
+    note "youtube ids to fetch: " . scalar(@todo);
+    open(my $out, '>>:raw', $cfile) or die;
+    $out->autoflush(1);
+    my $n = 0;
+    for my $id (@todo) {
+        my $j = qx{yt-dlp --no-warnings --skip-download -j -- '$id' 2>/dev/null};
+        my $d = eval {JSON::XS->new->utf8->decode($j)} // {};
+        my %v = map {$_ => $d->{$_}}
+            grep {defined $d->{$_}}
+            qw/title uploader channel artist track album release_year creator/;
+        $v{ok} = $d->{id} ? 1 : 0;
+        print $out $JSON->encode([$id, \%v]), "\n";
+        note "  yt $n/" . scalar(@todo) if ++$n % 50 == 0;
+    }
+    close $out;
+}
+
+#
+#  -- plan: dedupe, canonicalize, group albums, pick genres, build paths --
+#
+
+# Union-find: root of a set
+sub uf_find ($p, $i) {
+    $p->[$i] = uf_find($p, $p->[$i]) if $p->[$i] != $i;
+    return $p->[$i];
+}
+
+# Union-find: join two sets
+sub uf_join ($p, $i, $j) {
+    my $a = uf_find($p, $i);
+    my $b = uf_find($p, $j);
+    $p->[$b] = $a if $a != $b;
+}
+
+# Most common value of a list (ties: first seen), ignoring empties
+sub mode (@v) {
+    my %c;
+    my @order;
+    for (grep {defined && length} @v) {
+        push @order, $_ unless $c{$_}++;
+    }
+    return q{} unless @order;
+    my $best = $order[0];
+    for (@order) {
+        $best = $_ if $c{$_} > $c{$best};
+    }
+    return $best;
+}
+
+# Score MusicBrainz tags into canonical genre weights
+sub mb_genres ($tags, $w) {
+    my %g;
+    my $tot = sum0(map {max(1, $_->[1])} @$tags) || 1;
+    for my $t (@$tags) {
+        my $cg = TuneUp::map_genre($t->[0]) or next;
+        $g{$cg} += $w * max(1, $t->[1]) / $tot;
+    }
+    return \%g;
+}
+
+# Choose primary and secondary genres from weighted votes
+#   Args: votes hashref, forced primary or '', forced extras arrayref
+sub choose_genres ($votes, $force, $extra) {
+    my %fam;
+    my %sub;
+    for my $g (keys %$votes) {
+        my ($f, $s) = split m{/}, $g, 2;
+        next if $f eq 'Holiday' || $f eq 'Haunt';
+        $fam{$f} += $votes->{$g};
+        $sub{$f}{$g} += $votes->{$g} if $s;
+    }
+    my @fams = sort {$fam{$b} <=> $fam{$a} || $a cmp $b} keys %fam;
+    my $pick = sub ($f) {
+        my ($top) = sort {$sub{$f}{$b} <=> $sub{$f}{$a}} keys %{$sub{$f} // {}};
+        return $top && $sub{$f}{$top} >= 0.4 * $fam{$f} ? $top : $f;
+    };
+    my @g;
+    push @g, $force if $force;
+    if (@fams) {
+        my $top = $fam{$fams[0]};
+        for my $f (@fams) {
+            last if @g >= 3;
+            push @g, $pick->($f) if $fam{$f} >= 0.25 * $top || !@g;
+        }
+    }
+    for my $e (@$extra) {
+        push @g, $e unless grep {$_ eq $e} @g;
+    }
+    my %seen;
+    @g = grep {!$seen{$_}++} @g;
+    splice(@g, 4) if @g > 4;
+    return \@g;
+}
+
+# Build the whole plan
+sub cmd_plan {
+    my $recs = read_jsonl("$DB/parsed.jsonl");
+    my $mb   = load_cache("$DB/mb-artist.jsonl");
+    my $yt   = load_cache("$DB/yt.jsonl");
+    my $it   = load_cache("$DB/it-artist.jsonl");
+    for my $k (keys %$it) {
+        my $i = $it->{$k};
+        next unless $i->{name};
+        my $m = $mb->{$k} //= {};
+        push @{$m->{tags}}, [$i->{genre}, 3] if $i->{genre};
+        if (!$m->{name} && TuneUp::key($i->{name}) eq $k) {
+            $m->{name}  = $i->{name};
+            $m->{score} = 100;
+        }
+    }
+    my @review;
+    my $rv = sub ($conf, $cat, $path, $detail) {push @review, [$conf, $cat, $path, $detail]};
+    note "records: " . scalar(@$recs);
+
+    # Fill unknowns from YouTube metadata
+    for my $r (@$recs) {
+        my $y = $r->{ytid} && $yt->{$r->{ytid}} or next;
+        next unless $y->{ok};
+        if (!length $r->{artist}) {
+            my $a = $y->{artist} // $y->{creator} // q{};
+            my ($ta, $tt) = ($y->{title} // q{}) =~ /^(.+?)\s+-\s+(.+)$/;
+            $a ||= $ta // q{};
+            $a ||= ($y->{uploader} // q{}) =~ s/\s*-\s*Topic$|VEVO$//r
+                if ($y->{uploader} // q{}) =~ /- Topic$|VEVO$/;
+            if (length $a) {
+                ($r->{artist}) = TuneUp::split_artist(TuneUp::clean($a =~ s/,.*//r));
+                $rv->(
+                    'med', 'artist-from-youtube', $r->{path}, "artist=$r->{artist} (yt $r->{ytid})"
+                );
+            }
+            if ($tt
+                && (!length $r->{title} || TuneUp::key($r->{title}) =~ /\Q@{[TuneUp::key($ta)]}\E/))
+            {
+                my ($t, $s) = TuneUp::split_title($tt);
+                $r->{title} = TuneUp::title_case($t);
+                $r->{subtitle} ||= TuneUp::title_case($s);
+            }
+        }
+        if (length $y->{track} && !length $r->{title}) {
+            $r->{title} = TuneUp::title_case(TuneUp::clean($y->{track}));
+        }
+        if (!length $r->{album} && length($y->{album} // q{})) {
+            my $a = TuneUp::split_album($y->{album});
+            $r->{album} = TuneUp::title_case($a->{album});
+            $r->{subalbum} ||= TuneUp::title_case($a->{subalbum});
+            $rv->('med', 'album-from-youtube', $r->{path}, "album=$r->{album}");
+        }
+        $r->{year} ||= $y->{release_year} // q{};
+    }
+
+    # Canonical artist spellings
+    my %spell;
+    for my $r (@$recs) {
+        for my $a ($r->{artist}, $r->{aartist}) {
+            $spell{TuneUp::key($a)}{$a}++ if length $a;
+        }
+    }
+    my %canon;
+    for my $k (keys %spell) {
+        my $m = $mb->{$k};
+        if ($m && $m->{name} && ($m->{score} // 0) >= 90) {
+            $canon{$k} = TuneUp::clean($m->{name});
+            next;
+        }
+        my @c = sort {$spell{$k}{$b} <=> $spell{$k}{$a} || ($b =~ tr/a-z//) <=> ($a =~ tr/a-z//)}
+            keys %{$spell{$k}};
+        my @mixed = grep {/[a-z]/ && /[A-Z]/} @c;
+        my $best  = $mixed[0] // $c[0];
+        $best = TuneUp::title_case($best) if $best eq lc $best;
+        $canon{$k} = $best;
+    }
+    my $canon = sub ($a) {
+        return q{} unless length $a;
+        my $c = $canon{TuneUp::key($a)};
+        return $c if $c;
+        my $lead = TuneUp::lead_artist($a);
+        my $cl   = $canon{TuneUp::key($lead)};
+        return $cl && $lead ne $a ? $cl . substr($a, length $lead) : $a;
+    };
+    my %acount;
+    for my $r (@$recs) {
+        $r->{artist}  = $canon->($r->{artist});
+        $r->{aartist} = $canon->($r->{aartist});
+        $acount{TuneUp::key($r->{artist})}++;
+    }
+    for my $k (keys %acount) {
+        $WHOLE{$k} = 1 if ($mb->{$k} && $mb->{$k}{name}) || $acount{$k} >= 8;
+    }
+
+    # Tags rotated by a bad YouTube parse: artist=title, album=artist, title=album
+    for my $r (@$recs) {
+        next unless $r->{ytid} && length $r->{album};
+        my $ka = TuneUp::key($r->{album});
+        next unless ($acount{$ka} // 0) >= 5 && ($acount{TuneUp::key($r->{artist})} // 0) <= 3;
+        next if $ka eq TuneUp::key($r->{artist});
+        my ($ar, $al, $ti) = ($canon{$ka}, $r->{title}, $r->{artist});
+        $rv->(
+            'med', 'tags-rotated', $r->{path},
+            "was artist='$r->{artist}' album='$r->{album}' title='$r->{title}'"
+        );
+        $r->{artist}   = $ar;
+        $r->{album}    = TuneUp::title_case($al);
+        $r->{subalbum} = q{};
+        $r->{title}    = TuneUp::title_case($ti);
+    }
+
+    # Duplicate groups
+    my @p = (0 .. $#$recs);
+    my %byhash;
+    my %bypath;
+    for my $i (0 .. $#$recs) {
+        my $r = $recs->[$i];
+        $bypath{$r->{path}} = $i;
+        push @{$byhash{"$r->{hash}:$r->{alen}"}}, $i if $r->{hash} && $r->{hash} ne 'ERR';
+    }
+    for my $g (values %byhash) {
+        uf_join(\@p, $g->[0], $_) for @$g[1 .. $#$g];
+    }
+    for my $i (0 .. $#$recs) {
+        my $l = $recs->[$i]{link} or next;
+        my $j = $bypath{$l} // next;
+        uf_join(\@p, $i, $j);
+    }
+    my %fuzzy;
+    for my $i (0 .. $#$recs) {
+        my $r  = $recs->[$i];
+        my $kt = TuneUp::key($r->{title});
+        next unless length $kt && length $r->{artist};
+        push
+            @{$fuzzy{join '|', TuneUp::key(primary($r->{artist})), $kt, TuneUp::key($r->{subtitle})}
+            }, $i;
+    }
+    my $nposs = 0;
+    for my $g (values %fuzzy) {
+        next if @$g < 2;
+        my @s = sort {$recs->[$a]{dur} <=> $recs->[$b]{dur}} @$g;
+        for my $x (0 .. $#s) {
+            for my $y ($x + 1 .. $#s) {
+                my ($a, $b) = ($recs->[$s[$x]], $recs->[$s[$y]]);
+                last if $b->{dur} - $a->{dur} > 2;
+                next if uf_find(\@p, $s[$x]) == uf_find(\@p, $s[$y]);
+                my ($ka, $kb) = (TuneUp::key($a->{album}), TuneUp::key($b->{album}));
+                if ($ka eq $kb || !length $ka || !length $kb || !$a->{dur}) {
+                    uf_join(\@p, $s[$x], $s[$y]);
+                }
+                elsif ($nposs++ < 5000) {
+                    $rv->(
+                        'low', 'possible-duplicate', $a->{path},
+                        "same song as $b->{path} on a different album; both kept"
+                    );
+                }
+            }
+        }
+    }
+    my %groups;
+    push @{$groups{uf_find(\@p, $_)}}, $_ for 0 .. $#$recs;
+    note "dup groups: " . scalar(keys %groups) . " from " . scalar(@$recs) . " files";
+
+    # Merge each group into one track
+    my %srcrank = (Tunes => 3, New => 2, Old => 1, Other => 0);
+    my @tracks;
+    for my $g (values %groups) {
+        my @m = sort {
+            ($recs->[$b]{kbps} + ($recs->[$b]{ext} eq 'mp3' ? 64 : 0))
+                <=> ($recs->[$a]{kbps} + ($recs->[$a]{ext} eq 'mp3' ? 64 : 0))
+                || $srcrank{$recs->[$b]{src}} <=> $srcrank{$recs->[$a]{src}}
+        } @$g;
+        my @t   = sort {$srcrank{$recs->[$b]{src}} <=> $srcrank{$recs->[$a]{src}}} @$g;
+        my $rep = $recs->[$m[0]];
+        my %t = (src => $rep->{path}, ext => $rep->{ext}, members => [map {$recs->[$_]{path}} @$g]);
+        my $tagsrc = first {length $recs->[$_]{artist} && length $recs->[$_]{title}} @t;
+        $tagsrc //= $t[0];
+        my $ts = $recs->[$tagsrc];
+        $t{$_} = $ts->{$_} for qw/artist aartist title subtitle composer/;
+
+        for my $k (qw/album subalbum year ytid/) {
+            $t{$k} = first {length} ($ts->{$k}, map {$recs->[$_]{$k}} @t);
+            $t{$k} //= q{};
+        }
+        my $albsrc
+            = first {TuneUp::key($recs->[$_]{album}) eq TuneUp::key($t{album})} ($tagsrc, @t);
+        for my $k (qw/track tracks disc discs/) {
+            $t{$k} = $recs->[$albsrc]{$k} || max(map {$recs->[$_]{$k} || 0} @t);
+        }
+        $t{va}   = max(map {$recs->[$_]{va}} @t);
+        $t{dur}  = $rep->{dur};
+        $t{kbps} = $rep->{kbps};
+        my %kv;
+        for my $i (@t) {
+            my $h = $recs->[$i]{kv};
+            $kv{$_} //= $h->{$_} for keys %$h;
+        }
+        $t{kv} = \%kv;
+        my %seen;
+        $t{text} = [grep {!$seen{lc $_}++} map {@{$recs->[$_]{text}}} @t];
+        my %gm;
+        for my $i (@t) {
+            $gm{$_}++ for @{$recs->[$i]{gmap}};
+        }
+        $t{gmap} = \%gm;
+        $t{graw} = mode(map {$recs->[$_]{graw}} @t);
+        my @now = grep {$_} map {$recs->[$_]{r_now}} @t;
+        $t{rating} = @now ? max(@now) : max(0, map {$recs->[$_]{rating}} @t);
+        my @rb = grep {$_} map {$recs->[$_]{rb}} @t;
+        $t{rb} = {
+            'play-count'  => max(0, map {$_->{'play-count'}  // 0} @rb),
+            'last-played' => max(0, map {$_->{'last-played'} // 0} @rb),
+            'first-seen'  => min(map {$_->{'first-seen'} // 9e9} @rb, {'first-seen' => 9e9}) || 0,
+        };
+        $t{rb}{'first-seen'} = 0 if $t{rb}{'first-seen'} >= 9e9;
+        $t{conf} = 'high';
+
+        if (!length $t{artist} || !length $t{title}) {
+            $t{conf} = 'low';
+            $rv->('low', 'unknown-track', $t{src}, "artist='$t{artist}' title='$t{title}'");
+        }
+        push @tracks, \%t;
+    }
+    note "tracks after dedupe: " . scalar(@tracks);
+
+    # Album groups
+    my %albums;
+    for my $t (@tracks) {
+        my $ka = TuneUp::key($t->{album});
+        if (!length $ka) {
+            $t->{akey} = 'single|' . TuneUp::key(primary($t->{artist}));
+            next;
+        }
+        push @{$albums{$ka}}, $t;
+    }
+    my %agroups;
+    for my $ka (keys %albums) {
+        my $m = $albums{$ka};
+        my %by;
+        push @{$by{TuneUp::key(primary($_->{artist}))}}, $_ for @$m;
+        my @major = grep {@{$by{$_}} >= 3} keys %by;
+        my $split = 0;
+        if (@major >= 2) {
+            my %tn;
+            for my $a (@major) {
+                $tn{$_->{track}}{$a} = 1 for grep {$_->{track}} @{$by{$a}};
+            }
+            $split = grep {keys %{$tn{$_}} >= 2} keys %tn;
+        }
+        my %aa;
+        $aa{TuneUp::key($_->{aartist})}++ for grep {length $_->{aartist}} @$m;
+        my ($topaa) = sort {$aa{$b} <=> $aa{$a}} keys %aa;
+        if (!$split && $topaa && $aa{$topaa} >= 0.6 * @$m && !grep {$_->{va}} @$m) {
+            $agroups{"$ka|$topaa"} = {
+                tracks  => $m,
+                aartist => $canon{$topaa}
+                    // (first {TuneUp::key($_) eq $topaa} map {$_->{aartist}} @$m),
+                comp => 0,
+                conf => 'high'
+            };
+            next;
+        }
+        if ($split) {
+            for my $a (keys %by) {
+                $agroups{"$ka|$a"} = {
+                    tracks  => $by{$a},
+                    aartist => primary($by{$a}[0]{artist}),
+                    comp    => 0,
+                    conf    => 'high'
+                };
+            }
+            next;
+        }
+        my @arts  = sort {@{$by{$b}} <=> @{$by{$a}}} keys %by;
+        my $top   = @{$by{$arts[0]}};
+        my $share = $top / @$m;
+        my $va    = grep {$_->{va}} @$m;
+        if (@arts == 1 || ($share >= 0.6 && !($va && $share < 0.9))) {
+            my $conf = @arts == 1 || $share >= 0.75 ? 'high' : 'med';
+            my $g    = {
+                tracks  => $m,
+                aartist => primary($by{$arts[0]}[0]{artist}),
+                comp    => 0,
+                conf    => $conf
+            };
+            $agroups{"$ka|$arts[0]"} = $g;
+            $rv->(
+                'med', 'album-artist', $m->[0]{src},
+                "'$m->[0]{album}': $g->{aartist} has "
+                    . int(100 * $share)
+                    . "% of tracks; filed under them"
+            ) if $conf ne 'high';
+        }
+        elsif (@arts >= 3 || $va) {
+            my $conf = $share < 0.5 ? 'high' : 'med';
+            $agroups{"$ka|VA"}
+                = {tracks => $m, aartist => 'Various Artists', comp => 1, conf => $conf};
+            $rv->(
+                'med', 'compilation', $m->[0]{src},
+                "'$m->[0]{album}': "
+                    . scalar(@arts)
+                    . " artists, top share "
+                    . int(100 * $share)
+                    . "%; filed under Compilations"
+            ) if $conf ne 'high';
+        }
+        else {
+            for my $a (@arts) {
+                $agroups{"$ka|$a"} = {
+                    tracks  => $by{$a},
+                    aartist => primary($by{$a}[0]{artist}),
+                    comp    => 0,
+                    conf    => 'med'
+                };
+            }
+            $rv->(
+                'med', 'album-split', $m->[0]{src},
+                "'$m->[0]{album}': two artists sharing an album name; one folder each"
+            );
+        }
+    }
+    for my $t (grep {$_->{akey}} @tracks) {
+        push @{$agroups{$t->{akey}}{tracks}}, $t;
+        $agroups{$t->{akey}}{aartist} = primary($t->{artist}) || 'Unknown Artist';
+        $agroups{$t->{akey}}{single}  = 1;
+        $agroups{$t->{akey}}{comp}    = 0;
+        $agroups{$t->{akey}}{conf}    = 'high';
+    }
+    note "albums: "
+        . scalar(grep {!$_->{single}} values %agroups)
+        . ", single sets: "
+        . scalar(grep {$_->{single}} values %agroups);
+
+    # Album-level fields, genres, tags and paths
+    my %dirs;
+    my %files;
+    my @plan;
+    for my $ak (sort keys %agroups) {
+        my $g  = $agroups{$ak};
+        my $m  = $g->{tracks};
+        my $aa = $canon->($g->{aartist}) || 'Unknown Artist';
+        $aa = primary($aa) unless $canon{TuneUp::key($aa)};
+        $aa = $canon->($aa);
+        my $album = $g->{single} ? q{} : mode(map {$_->{album}} @$m);
+        my $suba  = $g->{single} ? q{} : mode(map {$_->{subalbum}} @$m);
+        my @yrs   = grep {$_} map {$_->{year}} @$m;
+        my $year  = $g->{single} ? q{} : (@yrs ? max(@yrs) : q{});
+        my $discs = max(0, map {max($_->{disc}, $_->{discs})} @$m);
+        my %trk;
+
+        for my $t (@$m) {
+            push @{$trk{$t->{disc} || 1}}, $t->{track} if $t->{track};
+        }
+        my %tot;
+        for my $d (keys %trk) {
+            my @n    = sort {$a <=> $b} @{$trk{$d}};
+            my $mx   = $n[-1];
+            my %have = map {$_ => 1} @n;
+            $tot{$d} = $mx if $mx >= 3 && $mx <= 99 && !grep {!$have{$_}} 1 .. $mx;
+        }
+
+        # Genre votes
+        my %v;
+        my %fileg;
+        for my $t (@$m) {
+            for my $gg (keys %{$t->{gmap}}) {
+                $v{$gg} += 1;
+                $fileg{(split m{/}, $gg)[0]} = 1;
+            }
+        }
+        my %artk;
+        $artk{TuneUp::key(primary($_->{artist}))}++ for @$m;
+        $artk{TuneUp::key($aa)} += @$m unless $g->{comp};
+        my %mbg;
+        for my $k (keys %artk) {
+            my $mm = $mb->{$k} or next;
+            my $w  = $artk{$k} * 1.5;
+            my $mg = mb_genres($mm->{tags} // [], $w);
+            $mbg{(split m{/}, $_)[0]} = 1 for keys %$mg;
+            $v{$_} += $mg->{$_} for keys %$mg;
+        }
+        my $hv    = sum0(map {$v{$_}} grep {/^Haunt/} keys %v);
+        my $haunt = $hv >= 0.3 * @$m;
+        $haunt ||= $HAUNT_ARTIST{TuneUp::key($aa)};
+        my $xmas = !$g->{single} && ($album =~ $XMAS_ALBUM || $suba =~ $XMAS_ALBUM);
+        my $hsub = 'Haunt/Background';
+        if ($haunt) {
+            my ($hs) = sort {$v{$b} <=> $v{$a}} grep {/^Haunt\//} keys %v;
+            $hsub = $hs if $hs;
+        }
+        my $gconf = !%v ? 'low' : (grep {$mbg{$_}} keys %fileg) ? 'high' : 'med';
+
+        for my $t (@$m) {
+            my %tv = $g->{comp} ? () : %v;
+            if ($g->{comp}) {
+                $tv{$_} += 1 for keys %{$t->{gmap}};
+                my $mm = $mb->{TuneUp::key(primary($t->{artist}))};
+                if ($mm) {
+                    my $mg = mb_genres($mm->{tags} // [], 1.5);
+                    $tv{$_} += $mg->{$_} for keys %$mg;
+                }
+            }
+            my $force = q{};
+            my @extra;
+            my $tt = "$t->{title} $t->{subtitle}";
+            if ($haunt) {
+                $force = $hsub;
+                $force = 'Haunt/Radio Ad' if $tt =~ /\b(?:radio )?(?:ad|spot|commercial|promo)\b/i;
+                $force = 'Haunt/SFX'      if $tt =~ /sound ?effects?|\bsfx\b/i;
+                push @extra, 'Holiday/Halloween';
+            }
+            elsif ($xmas) {
+                $force = 'Holiday/Christmas';
+            }
+            push @extra, 'Holiday/Christmas' if !$xmas && $tt =~ $XMAS_TITLE;
+            push @extra, 'Holiday/Patriotic' if $tt           =~ $PATRIOT;
+            push @extra, 'Holiday/Halloween' if $tt           =~ $HALLOWEEN;
+            delete $tv{$_} for grep {/^(?:Haunt|Holiday)/} keys %tv;
+            my $genres = choose_genres(\%tv, $force, \@extra);
+            $t->{genres} = $genres;
+            $rv->('low', 'genre-unknown', $t->{src}, "no genre evidence; left blank") if !@$genres;
+        }
+        $rv->(
+            'med', 'genre', $m->[0]{src},
+            "'$aa / $album': genre @{$m->[0]{genres}} from one source only (file: "
+                . join(',', sort keys %fileg)
+                . "; MB: "
+                . join(',', sort keys %mbg) . ")"
+        ) if $gconf eq 'med' && !$g->{single} && @$m >= 3 && keys %fileg && keys %mbg;
+
+        # Paths
+        my $adir = $g->{comp} ? 'Compilations' : TuneUp::path_part($aa);
+        my $alname
+            = $g->{single} ? 'Singles' : TuneUp::path_part($album . ($year ? " ($year)" : q{}));
+        my $dir = "$LIB/$adir/$alname";
+        if ($dirs{lc $dir} && $dirs{lc $dir} ne $ak) {
+            my $alt = TuneUp::path_part(
+                $album . ($suba ? " --- $suba" : q{}) . ($year ? " ($year)" : q{}));
+            my $d2 = "$LIB/$adir/$alt";
+            my $i  = 2;
+            while ($dirs{lc $d2} && $dirs{lc $d2} ne $ak) {
+                $d2 = "$LIB/$adir/"
+                    . TuneUp::path_part("$album [" . $i++ . ']' . ($year ? " ($year)" : q{}));
+            }
+            $rv->(
+                'low', 'folder-collision', $m->[0]{src},
+                "two different albums map to $dir; this one uses " . substr($d2, length($LIB) + 1)
+            );
+            $dir = $d2;
+        }
+        $dirs{lc $dir} = $ak;
+
+        for my $t (
+            sort {
+                       ($a->{disc} || 1) <=> ($b->{disc} || 1)
+                    || $a->{track} <=> $b->{track}
+                    || $a->{title} cmp $b->{title}
+            } @$m
+            )
+        {
+            my $fa = $g->{comp} ? primary($t->{artist}) : $aa;
+            $fa ||= 'Unknown Artist';
+            my $tit  = length $t->{title} ? $t->{title} : 'Untitled';
+            my $base = "$fa - $tit" . ($t->{subtitle} ? " ($t->{subtitle})" : q{});
+            $base = TuneUp::path_part($base, 200);
+            my $file = "$dir/$base.mp3";
+            if ($files{lc $file}) {
+                my $b2 = $base . (($discs > 1 && $t->{disc}) ? " (Disc $t->{disc})" : q{});
+                $file = "$dir/$b2.mp3";
+                my $i = 2;
+                while ($files{lc $file}) {
+                    $file = "$dir/$b2 (" . $i++ . ").mp3";
+                }
+                $rv->(
+                    'low', 'name-collision', $t->{src},
+                    "another recording already named '$base' in this folder; saved as "
+                        . fileparse($file)
+                );
+            }
+            $files{lc $file} = 1;
+
+            # Comment lines, tag: value form
+            my @c;
+            push @c, "YTID: $t->{ytid}" if $t->{ytid};
+            for my $k ('Label', 'Catalog', 'Release-Country', 'Featuring', 'From',
+                sort keys %{$t->{kv}})
+            {
+                next unless defined $t->{kv}{$k} && length $t->{kv}{$k};
+                push @c, "$k: " . delete $t->{kv}{$k};
+            }
+            push @c, "Original-Year: $t->{year}"
+                if $t->{year} && $year && $t->{year} ne $year && !$g->{single};
+            push @c, @{$t->{text}};
+
+            my $title = $t->{title} . ($t->{subtitle} ? " --- $t->{subtitle}" : q{});
+            my $talb  = $g->{single} ? q{} : $album . ($suba ? " --- $suba" : q{});
+            my $art   = $t->{artist} || $fa;
+            $art = $aa if !$g->{comp} && TuneUp::key(primary($art)) ne TuneUp::key($aa) && 0;
+            my $d = $t->{disc} || ($discs > 1 ? 1 : 0);
+            #<<<
+            push @plan, {
+                src     => $t->{src},
+                ext     => $t->{ext},
+                dest    => $file,
+                members => $t->{members},
+                rating  => $t->{rating},
+                dur     => $t->{dur},
+                rb      => $t->{rb},
+                conf    => $t->{conf} eq 'low' || $g->{conf} eq 'low' ? 'low' : $g->{conf},
+                tags    => {
+                    title   => $title,
+                    artist  => $art,
+                    aartist => $g->{comp} ? 'Various Artists' : $aa,
+                    album   => $talb,
+                    genres  => $t->{genres},
+                    year    => $g->{single} ? ($t->{year} || q{}) : $year,
+                    track   => $t->{track} ? $t->{track} . ($t->{tracks} || $tot{$d || 1} ? '/' . ($t->{tracks} || $tot{$d || 1}) : q{}) : q{},
+                    disc    => $discs > 1 ? ($d || 1) . "/$discs" : q{},
+                    comp    => $g->{comp},
+                    label   => $t->{kv}{Label} // ((grep {/^Label: /} @c)[0] // q{}) =~ s/^Label: //r,
+                    catalog => ((grep {/^Catalog: /} @c)[0] // q{}) =~ s/^Catalog: //r,
+                    comment => join("\n", @c),
+                },
+            };
+            #>>>
+        }
+    }
+    write_jsonl("$DB/plan.jsonl", \@plan);
+    note "plan: " . scalar(@plan) . " files";
+
+    # Mapping of every source file to its library file
+    open(my $mf, '>', "$MUSIC/logs/mapping.tsv") or die;
+    say $mf join "\t", qw/source library kept/;
+    for my $p (@plan) {
+        for my $s (@{$p->{members}}) {
+            say $mf join "\t", $s, $p->{dest}, $s eq $p->{src} ? 'kept' : 'duplicate';
+        }
+    }
+    close $mf;
+
+    # Review list, worst first
+    my %ord = (low => 0, med => 1, high => 2);
+    open(my $rf, '>', "$MUSIC/review.tsv") or die;
+    say $rf join "\t", qw/confidence category source detail/;
+    for my $r (sort {$ord{$a->[0]} <=> $ord{$b->[0]} || $a->[1] cmp $b->[1] || $a->[2] cmp $b->[2]}
+        @review)
+    {
+        say $rf join "\t", map {s/[\t\n]/ /gr} @$r;
+    }
+    close $rf;
+    my %rc;
+    $rc{"$_->[0] $_->[1]"}++ for @review;
+    note "review: $_ = $rc{$_}" for sort keys %rc;
+}
+
+#
+#  -- apply: copy or convert into the library and write tags --
+#
+
+# Write our tags into an MP3 file; returns '' or an error
+sub write_tags ($file, $t, $rating) {
+    my $mp3 = MP3::Tag->new(encode('UTF-8', $file)) or return 'cannot open';
+    $mp3->get_tags;
+    $mp3->{ID3v1}->remove_tag if exists $mp3->{ID3v1};
+    my $id3 = $mp3->{ID3v2} // $mp3->new_tag('ID3v2');
+    my $v4  = ($id3->version // 3) >= 4;
+    my $ids = $id3->get_frame_ids;
+    for my $f (keys %$ids) {
+        next
+            unless $f
+            =~ /^(?:TIT2|TPE1|TPE2|TALB|TCON|TYER|TDRC|TRCK|TPOS|TCMP|TPUB|COMM|POPM|TXXX)/;
+        if ($f =~ /^TXXX/) {
+            my $x = $id3->get_frame($f);
+            next unless ref $x && ($x->{Description} // q{}) =~ /^(?:CATALOGNUMBER|YTID)$/i;
+        }
+        if ($f =~ /^COMM/) {
+            my $x = $id3->get_frame($f);
+            next if ref $x && ($x->{Description} // q{}) =~ /^iTun/;
+        }
+        $id3->remove_frame($f);
+    }
+    $id3->add_frame('TIT2',                $t->{title})                    if length $t->{title};
+    $id3->add_frame('TPE1',                $t->{artist})                   if length $t->{artist};
+    $id3->add_frame('TPE2',                $t->{aartist})                  if length $t->{aartist};
+    $id3->add_frame('TALB',                $t->{album})                    if length $t->{album};
+    $id3->add_frame('TCON',                join("\x{0}", @{$t->{genres}})) if @{$t->{genres}};
+    $id3->add_frame($v4 ? 'TDRC' : 'TYER', $t->{year})                     if length $t->{year};
+    $id3->add_frame('TRCK',                $t->{track})                    if length $t->{track};
+    $id3->add_frame('TPOS',                $t->{disc})                     if length $t->{disc};
+    $id3->add_frame('TCMP',                '1')                            if $t->{comp};
+    $id3->add_frame('TPUB',                $t->{label})                    if length $t->{label};
+    $id3->add_frame('TXXX', 0, 'CATALOGNUMBER', $t->{catalog}) if length $t->{catalog};
+    $id3->add_frame('COMM', 'eng', q{}, $t->{comment})         if length $t->{comment};
+    $id3->add_frame('POPM', 'Windows Media Player 9 Series', TuneUp::stars_to_popm($rating), 0)
+        if $rating;
+    my $ok = eval {$id3->write_tag; 1};
+    return $ok ? q{} : "tag write failed: $@";
+}
+
+# Convert a non-MP3 file to MP3 with ffmpeg; returns '' or an error
+sub convert ($src, $dst) {
+    my @cmd = (
+        'ffmpeg',              '-nostdin',
+        '-loglevel',           'error',
+        '-y',                  '-i',
+        encode('UTF-8', $src), '-map',
+        '0:a:0',               '-c:a',
+        'libmp3lame',          '-q:a',
+        '1',                   '-ar',
+        '44100',               '-map_metadata',
+        '0',                   '-id3v2_version',
+        '3',                   encode('UTF-8', $dst),
+    );
+    system(@cmd) == 0 or return "ffmpeg failed: $?";
+    return q{};
+}
+
+# Process one plan entry; returns '' or an error
+#   Args: plan entry, where this source was put by an earlier run (or '')
+sub apply_one ($p, $prev) {
+    my $dst = $p->{dest};
+    my $d8  = encode('UTF-8', $dst);
+    make_path(encode('UTF-8', dirname($dst)));
+    if (!-e $d8 && $prev && $prev ne $dst && -e encode('UTF-8', $prev)) {
+        rename(encode('UTF-8', $prev), $d8) or return "move failed: $!";
+    }
+    my $tmp = "$dst.part";
+    if (!-e $d8) {
+        my $err
+            = $p->{ext} eq 'mp3'
+            ? (copy(encode('UTF-8', $p->{src}), encode('UTF-8', $tmp)) ? q{} : "copy failed: $!")
+            : convert($p->{src}, $tmp);
+        if ($err) {
+            unlink encode('UTF-8', $tmp);
+            return $err;
+        }
+        rename encode('UTF-8', $tmp), $d8 or return "rename failed: $!";
+    }
+    return write_tags($dst, $p->{tags}, $p->{rating});
+}
+
+# Where earlier apply runs put each source file: {src => [dest, tag signature]}
+sub load_applied {
+    my %a;
+    for my $f (sort glob("$DB/applied/*.tsv")) {
+        open(my $fh, '<:utf8', $f) or next;
+        while (<$fh>) {
+            chomp;
+            my ($s, $d, $sig) = split /\t/;
+            $a{$s} = [$d, $sig // q{}] if defined $d;
+        }
+    }
+    return \%a;
+}
+
+# Signature of the tags we would write, so unchanged files are skipped on re-runs
+sub tag_sig ($p) {
+    return Digest::MD5::md5_hex($JSON->encode([$p->{tags}, $p->{rating}]));
+}
+
+# Copy/convert and tag every planned file, in parallel workers
+sub cmd_apply {
+    my $plan    = read_jsonl("$DB/plan.jsonl");
+    my $workers = $opts->{jobs} || 4;
+    my $done    = load_applied();
+    my $stamp   = strftime('%Y%m%d-%H%M%S', localtime);
+    my @kids;
+    make_path("$DB/applied");
+    note "applying " . scalar(@$plan) . " files with $workers workers";
+    for my $w (0 .. $workers - 1) {
+        my $pid = fork() // die "fork: $!";
+        if (!$pid) {
+            open(my $log, '>',       "$MUSIC/logs/apply.$w.tsv")  or die;
+            open(my $st,  '>>:utf8', "$DB/applied/$stamp.$w.tsv") or die;
+            $log->autoflush(1);
+            $st->autoflush(1);
+            for my $i (grep {$_ % $workers == $w} 0 .. $#$plan) {
+                my $p    = $plan->[$i];
+                my $prev = $done->{$p->{src}} // [q{}, q{}];
+                my $sig  = tag_sig($p);
+                next
+                    if $prev->[0] eq $p->{dest}
+                    && $prev->[1] eq $sig
+                    && -e encode('UTF-8', $p->{dest});
+                my $err = eval {apply_one($p, $prev->[0])} // "died: $@";
+                say $log join "\t", $err ? 'ERR' : 'ok', $p->{src}, $p->{dest}, $err =~ s/\s+/ /gr;
+                say $st join "\t", $p->{src}, $p->{dest}, $sig if !$err;
+            }
+            exit 0;
+        }
+        push @kids, $pid;
+    }
+    waitpid($_, 0) for @kids;
+    note "apply done";
+}
+
+#
+#  -- rhythmbox: new database and playlists pointing at the library --
+#
+
+# XML-escape text
+sub xq ($s) {
+    $s =~ s/&/&amp;/g;
+    $s =~ s/</&lt;/g;
+    $s =~ s/>/&gt;/g;
+    $s =~ s/"/&quot;/g;
+    return $s;
+}
+
+# file:// URI for a path, the way Rhythmbox writes them
+sub file_uri ($p) {
+    return 'file://' . join '/',
+        map {uri_escape_utf8($_, q{^A-Za-z0-9\-._~!$&'()*+,;=:@})} split m{/}, $p, -1;
+}
+
+# Write a Rhythmbox db (ratings, play counts) and playlists for the new library into db/
+sub cmd_rhythmbox {
+    my $plan = read_jsonl("$DB/plan.jsonl");
+    my %map;
+    for my $p (@$plan) {
+        $map{$_} = $p->{dest} for @{$p->{members}};
+    }
+    my $rbdir = "$HOME/.local/share/rhythmbox";
+    open(my $out, '>:utf8', "$DB/rhythmdb.xml") or die;
+    my $in;
+
+    # Rebuild cleanly: header, one song entry per library file, then non-song entries
+    open($in, '<:utf8', "$rbdir/rhythmdb.xml") or die;
+    local $/;
+    my $xml = <$in>;
+    close $in;
+    my ($hdr) = $xml =~ /^(.*?<rhythmdb[^>]*>)/s;
+    my @other = $xml =~ /(<entry type="(?!song")[^"]*">.*?<\/entry>)/gs;
+    print $out "$hdr\n";
+    my $now = time;
+
+    for my $p (sort {$a->{dest} cmp $b->{dest}} @$plan) {
+        my $t  = $p->{tags};
+        my @st = stat(encode('UTF-8', $p->{dest}));
+        next unless @st;
+        my ($tn) = $t->{track} =~ /^(\d+)/;
+        my ($dn) = $t->{disc}  =~ /^(\d+)/;
+        my $alb  = $t->{album} ne q{} ? $t->{album} : 'Singles';
+        print $out qq{  <entry type="song">\n};
+        print $out "    <title>" . xq($t->{title}) . "</title>\n";
+        print $out "    <genre>" . xq($t->{genres}[0] // 'Unknown') . "</genre>\n";
+        print $out "    <artist>" . xq($t->{artist}) . "</artist>\n";
+        print $out "    <album>" . xq($alb) . "</album>\n";
+        print $out "    <track-number>$tn</track-number>\n"                 if $tn;
+        print $out "    <disc-number>$dn</disc-number>\n"                   if $dn;
+        print $out "    <duration>" . int($p->{dur} // 0) . "</duration>\n" if $p->{dur};
+        print $out "    <file-size>$st[7]</file-size>\n";
+        print $out "    <location>" . xq(file_uri($p->{dest})) . "</location>\n";
+        print $out "    <mtime>$st[9]</mtime>\n";
+        print $out "    <first-seen>" . ($p->{rb}{'first-seen'} || int $now) . "</first-seen>\n";
+        print $out "    <last-seen>" . int($now) . "</last-seen>\n";
+        print $out "    <rating>$p->{rating}</rating>\n" if $p->{rating};
+        print $out "    <play-count>$p->{rb}{'play-count'}</play-count>\n"
+            if $p->{rb}{'play-count'};
+        print $out "    <last-played>$p->{rb}{'last-played'}</last-played>\n"
+            if $p->{rb}{'last-played'};
+        print $out "    <date>"
+            . ($t->{year} ? int(($t->{year} - 1) * 365.2425) + 1 : 0)
+            . "</date>\n"
+            if $t->{year};
+        print $out "    <media-type>audio/mpeg</media-type>\n";
+        print $out "    <album-artist>" . xq($t->{aartist}) . "</album-artist>\n"
+            if length $t->{aartist};
+        print $out "    <comment>" . xq($t->{comment}) . "</comment>\n" if length $t->{comment};
+        print $out "  </entry>\n";
+    }
+    print $out "  $_\n" for @other;
+    print $out "</rhythmdb>\n";
+    close $out;
+
+    # Playlists: remap static entries
+    open($in, '<:utf8', "$rbdir/playlists.xml") or die;
+    my $pl = <$in>;
+    close $in;
+    my $miss = 0;
+    $pl =~ s{<location>file://([^<]+)</location>}{
+        my $old = decode('UTF-8', uri_unescape($1)) =~ s/&amp;/&/gr =~ s/&apos;/'/gr;
+        my $new = $map{$old};
+        $miss++ unless $new;
+        "<location>" . xq(file_uri($new // $old)) . "</location>"
+    }ge;
+    open(my $po, '>:utf8', "$DB/playlists.xml") or die;
+    print $po $pl;
+    close $po;
+    note "rhythmbox db and playlists written to $DB ($miss playlist entries not in library)";
+}
+
+#
+#  -- verify: every planned file exists, decodes and has tags --
+#
+
+# Check the built library against the plan
+sub cmd_verify {
+    my $plan = read_jsonl("$DB/plan.jsonl");
+    my ($ok, $missing, $bad) = (0, 0, 0);
+    open(my $vf, '>', "$MUSIC/logs/verify.tsv") or die;
+    for my $p (@$plan) {
+        my $d8 = encode('UTF-8', $p->{dest});
+        if (!-s $d8) {
+            $missing++;
+            say $vf "MISSING\t$p->{dest}\t$p->{src}";
+            next;
+        }
+        my $mp3 = MP3::Tag->new($d8);
+        my $t   = $mp3 && eval {$mp3->get_tags; $mp3->{ID3v2}};
+        my $ti  = $t ? ($t->get_frame('TIT2') // q{}) : q{};
+        if (!$t || $ti ne $p->{tags}{title}) {
+            $bad++;
+            say $vf "BADTAG\t$p->{dest}\t" . ($ti // q{});
+            next;
+        }
+        $ok++;
+    }
+    my $files = () = qx{find '$LIB' -type f -name '*.mp3'};
+    say "verify: ok $ok, missing $missing, bad tags $bad; library holds $files mp3 files";
+    say $vf "SUMMARY\tok=$ok\tmissing=$missing\tbadtag=$bad\tfiles=$files";
+    close $vf;
+}
+
+# Move library files the plan no longer wants into ~/Music/stale, drop empty folders
+sub cmd_prune {
+    my $plan = read_jsonl("$DB/plan.jsonl");
+
+    # Compare decoded names on both sides: "use open" decodes qx{} output
+    my %want = map {$_->{dest} => 1} @$plan;
+    my $n    = 0;
+    for my $f (split /\0/, qx{find '$LIB' -type f -print0}) {
+        next if $want{$f};
+        my $to = "$MUSIC/stale" . substr($f, length $LIB);
+        make_path(dirname($to));
+        rename(encode('UTF-8', $f), encode('UTF-8', $to)) and $n++;
+    }
+    system('find', encode('UTF-8', $LIB), '-mindepth', '1', '-type', 'd', '-empty', '-delete');
+    note "pruned $n stale files into $MUSIC/stale";
+}
+
+#
+# --- Main ---
+#
+#<<<
+GetOptions($opts,
+    'help|h',
+    'jobs|j=i',
+    'survey|s=s',
+) or pod2usage(-verbose => 0, -exitval => 22);
+#>>>
+pod2usage(-verbose => 1, -exitval => 0) if $opts->{help};
+binmode STDOUT, ':utf8';
+binmode STDERR, ':utf8';
+make_path($DB, $LIB, "$MUSIC/inbox", "$MUSIC/logs");
+my %cmd = (
+    catalog   => \&cmd_catalog,
+    parse     => \&cmd_parse,
+    lookup    => \&cmd_lookup,
+    ytlookup  => \&cmd_ytlookup,
+    itlookup  => \&cmd_itlookup,
+    plan      => \&cmd_plan,
+    apply     => \&cmd_apply,
+    rhythmbox => \&cmd_rhythmbox,
+    verify    => \&cmd_verify,
+    prune     => \&cmd_prune,
+);
+my $c = shift(@ARGV) // q{};
+my $f = $cmd{$c}
+    or pod2usage(-verbose => 0, -exitval => 22, -message => "*** Unknown command '$c'");
+$f->();
+exit 0;
+
+__END__
+
+=head1 NAME
+
+tuneup - Rebuild a clean, de-duplicated, consistently tagged music library
+
+=head1 SYNOPSIS
+
+ tuneup [options] COMMAND
+
+ Commands, in order:
+  catalog    Merge exiftool tag dumps, audio hashes, Rhythmbox ratings and
+             old fixtunes path maps into ~/Music/db/catalog.jsonl
+  parse      Clean and split every file's fields into db/parsed.jsonl
+  lookup     MusicBrainz artist names and genres; YouTube metadata for unknowns
+  plan       Dedupe, canonicalize artists, group albums and compilations,
+             choose genres, build paths; writes db/plan.jsonl,
+             ~/Music/review.tsv and ~/Music/logs/mapping.tsv
+  apply      Copy (or convert to MP3) into ~/Music/library and write tags
+  rhythmbox  Write a Rhythmbox database and playlists for the new library
+  verify     Check every planned file exists and carries its tags
+
+ Options:
+  -h  --help        Show this help
+  -j  --jobs N      Parallel workers for apply (default 4)
+  -s  --survey DIR  Directory of exiftool JSON dumps (catalog)
+
+=head1 DESCRIPTION
+
+The successor to fixtunes.  Sources are never modified: the new library is
+built by copying.  Audio hashes come from ft-hash.  Naming:
+
+  library/Artist/Album (Year)/Artist - Title (Subtitle).mp3
+  library/Artist/Singles/Artist - Title.mp3
+  library/Compilations/Album (Year)/Track Artist - Title.mp3
+
+Subalbum and subtitle are kept in the tags as "Album --- Subalbum" and
+"Title --- Subtitle".  The comment holds "Key: value" lines (YTID, Label,
+Catalog, Featuring, ...).  Ratings are written as a POPM frame.
+
+=cut

@@ -1,0 +1,60 @@
+#!/usr/bin/perl
+# ft-hash: print "path<TAB>audiohash<TAB>audiolen" for each file path on stdin.
+# The hash samples the audio payload only (ID3v2/ID3v1/APE tags skipped),
+# so two copies that differ only in their tags hash the same.
+use v5.36;
+use Digest::MD5 qw/md5_hex/;
+
+# Return the audio payload's [start, length] for an MP3, skipping tag blocks
+sub audio_span ($fh, $size) {
+    my ($start, $end) = (0, $size);
+    my $hdr;
+    while (sysseek($fh, $start, 0) && sysread($fh, $hdr, 10) == 10 && substr($hdr, 0, 3) eq 'ID3') {
+        my @b   = unpack('C4', substr($hdr, 6, 4));
+        my $len = ($b[0] << 21) | ($b[1] << 14) | ($b[2] << 7) | $b[3];
+        $len   += 10 if ord(substr($hdr, 5, 1)) & 0x10;    # footer present
+        $start += 10 + $len;
+    }
+    my $t;
+    if (   $end - $start > 128
+        && sysseek($fh, $end - 128, 0)
+        && sysread($fh, $t, 3) == 3
+        && $t eq 'TAG')
+    {
+        $end -= 128;
+    }
+    if (   $end - $start > 32
+        && sysseek($fh, $end - 32, 0)
+        && sysread($fh, $t, 8) == 8
+        && $t eq 'APETAGEX')
+    {
+        my $f;
+        sysread($fh, $f, 8);
+        sysread($fh, $f, 4);
+        $end -= 32 + unpack('V', $f);
+    }
+    return ($start, $end - $start);
+}
+
+# Hash three 32 KiB samples at 25/50/75% of the audio payload, plus its length
+sub hash_file ($path) {
+    open(my $fh, '<:raw', $path) or return;
+    my $size = -s $fh;
+    my ($start, $len) = $path =~ m{\.mp3$}i ? audio_span($fh, $size) : (0, $size);
+    return if $len <= 0;
+    my $ctx = Digest::MD5->new;
+    $ctx->add($len);
+    for my $frac (0.25, 0.5, 0.75) {
+        my $buf = '';
+        sysseek($fh, $start + int($len * $frac), 0);
+        sysread($fh, $buf, 32768);
+        $ctx->add($buf);
+    }
+    return ($ctx->hexdigest, $len);
+}
+
+while (my $p = <STDIN>) {
+    chomp $p;
+    my ($h, $l) = hash_file($p);
+    say join("\t", $p, $h // 'ERR', $l // 0);
+}
