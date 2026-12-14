@@ -419,7 +419,7 @@ sub analyze_metadata {
 #     a => artist
 #     A => "artist - " or blank if unknown
 #     l => album
-#     L => "album - " or blank if unknown
+#     L => " - album" or blank if unknown
 #     b => subalbum
 #     y => year
 #     Y => " (year)" or blank if none
@@ -468,7 +468,7 @@ sub build_newpath {
     $newpath                =~ s{\%a}{$artist}g;
     $a->{artist} ? $newpath =~ s{\%A}{$artist - }g : $newpath =~ s{\%A}{}g;
     $newpath                =~ s{\%l}{$album}g;
-    $a->{album} ? $newpath  =~ s{\%L}{$album - }g : $newpath =~ s{\%L}{}g;
+    $a->{album} ? $newpath  =~ s{\%L}{ - $album}g  : $newpath =~ s{\%L}{}g;
     $newpath                =~ s{\%b}{$subalbum}g;
     $year ? $newpath =~ s{\%y}{$year}g      : $newpath =~ s{\%y}{0000}g;
     $year ? $newpath =~ s{\%Y}{ \($year\)}g : $newpath =~ s{\%Y}{}g;
