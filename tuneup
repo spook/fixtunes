@@ -78,6 +78,29 @@ sub note (@m) {
     say STDERR strftime('%H:%M:%S ', localtime), @m;
 }
 
+# Per-YouTube-ID tag overrides from db/overrides.tsv
+my %OVR;
+
+sub overrides {
+    return \%OVR if %OVR;
+    open(my $fh, '<:utf8', "$DB/overrides.tsv") or return \%OVR;
+    while (my $l = <$fh>) {
+        chomp $l;
+        next if $l =~ /^#/ || $l !~ /\S/;
+        my ($id, $ar, $ti, $st, $al, $yr, $g, $kv) = split /\t/, $l, -1;
+        $OVR{$id} = {
+            artist   => $ar,
+            title    => $ti,
+            subtitle => $st // q{},
+            album    => $al // q{},
+            year     => $yr // q{},
+            genres   => [grep {length} split /;/, $g                          // q{}],
+            kv       => {map {split /=/, $_, 2} grep {length} split /\|/, $kv // q{}},
+        };
+    }
+    return \%OVR;
+}
+
 # Read a JSON-lines file into an array of hashrefs
 sub read_jsonl ($file) {
     my @r;
@@ -167,6 +190,12 @@ sub dur_secs ($d) {
 # Build the catalog from the exiftool dumps, hash file and Rhythmbox databases
 sub cmd_catalog {
     my $survey = $opts->{survey} or die "*** --survey DIR (exiftool JSON dumps) required\n";
+
+    # Source paths (prefixes) kept out of the library, one per line in db/exclude.txt
+    my @excl;
+    if (open(my $xf, "<:utf8", "$DB/exclude.txt")) {
+        @excl = map {s/^~/$ENV{HOME}/r} grep {/\S/ && !/^#/} map {s/\s+$//r} <$xf>;
+    }
     my %hash;
     open(my $hf, '<:utf8', "$DB/hashes.tsv") or die "*** No $DB/hashes.tsv\n";
     while (<$hf>) {
@@ -211,6 +240,7 @@ sub cmd_catalog {
         }
         for my $x (@$d) {
             my $p = $x->{SourceFile};
+            next if grep {index($p, $_) == 0} @excl;
             my $g = $x->{Genre} // q{};
             $g = q{} if $g =~ /^none$/i;
             my $popm = $x->{Popularimeter} // q{};
@@ -375,7 +405,7 @@ sub parse_one ($c) {
     # Steve's own ratings only: embedded POPM came blanket-set with downloads
     my $rating = $c->{r_now} || $c->{r_old} || 0;
     #<<<
-    return {
+    my $rec = {
         path     => $p,
         src      => $c->{src},
         ext      => $c->{ext},
@@ -407,6 +437,18 @@ sub parse_one ($c) {
         composer => $d->{composer},
     };
     #>>>
+    if (my $o = overrides()->{$ytid}) {
+        $rec->{$_} = $o->{$_} for qw/artist title subtitle album year/;
+        $rec->{$_} = TuneUp::title_case($rec->{$_}) for qw/title subtitle album/;
+        $rec->{subtitle} ||= 'Instrumental' if $p =~ /instrumental/i;
+        $rec->{subalbum} = $rec->{aartist} = q{};
+        $rec->{track}    = $rec->{tracks}  = q{};
+        $rec->{va}       = 0;
+        $rec->{gforce}   = $o->{genres};
+        $rec->{kv}{$_}   = $o->{kv}{$_} for keys %{$o->{kv}};
+        $rec->{ovr}      = 1;
+    }
+    return $rec;
 }
 
 # Parse every catalog record
@@ -742,8 +784,10 @@ sub cmd_plan {
     };
     my %acount;
     for my $r (@$recs) {
-        $r->{artist}  = $canon->($r->{artist});
-        $r->{aartist} = $canon->($r->{aartist});
+        unless ($r->{ovr}) {
+            $r->{artist}  = $canon->($r->{artist});
+            $r->{aartist} = $canon->($r->{aartist});
+        }
         $acount{TuneUp::key($r->{artist})}++;
     }
     for my $k (keys %acount) {
@@ -752,6 +796,7 @@ sub cmd_plan {
 
     # Tags rotated by a bad YouTube parse: artist=title, album=artist, title=album
     for my $r (@$recs) {
+        next if $r->{ovr};
         next unless $r->{ytid} && length $r->{album};
         my $ka = TuneUp::key($r->{album});
         next unless ($acount{$ka} // 0) >= 5 && ($acount{TuneUp::key($r->{artist})} // 0) <= 3;
@@ -834,7 +879,9 @@ sub cmd_plan {
         my $tagsrc = first {length $recs->[$_]{artist} && length $recs->[$_]{title}} @t;
         $tagsrc //= $t[0];
         my $ts = $recs->[$tagsrc];
-        $t{$_} = $ts->{$_} for qw/artist aartist title subtitle composer/;
+        $t{$_}     = $ts->{$_} for qw/artist aartist title subtitle composer/;
+        $t{gforce} = first {@{$_ // []}} map {$recs->[$_]{gforce}} @t;
+        $t{ovr}    = max(map {$recs->[$_]{ovr} // 0} @t);
 
         for my $k (qw/album subalbum year ytid/) {
             $t{$k} = first {length} ($ts->{$k}, map {$recs->[$_]{$k}} @t);
@@ -1061,6 +1108,10 @@ sub cmd_plan {
             my $force = q{};
             my @extra;
             my $tt = "$t->{title} $t->{subtitle}";
+            if (@{$t->{gforce} // []}) {
+                $t->{genres} = [@{$t->{gforce}}];
+                next;
+            }
             if ($haunt) {
                 $force = $hsub;
                 $force = 'Haunt/Radio Ad' if $tt =~ /\b(?:radio )?(?:ad|spot|commercial|promo)\b/i;
@@ -1118,10 +1169,19 @@ sub cmd_plan {
         {
             my $fa = $g->{comp} ? primary($t->{artist}) : $aa;
             $fa ||= 'Unknown Artist';
+            # A subtitle with no title is the title
+            ($t->{title}, $t->{subtitle}) = ($t->{subtitle}, q{})
+                if !length $t->{title} && length $t->{subtitle};
             my $tit  = length $t->{title} ? $t->{title} : 'Untitled';
-            my $base = "$fa - $tit" . ($t->{subtitle} ? " ($t->{subtitle})" : q{});
-            $base = TuneUp::path_part($base, 200);
+            # No subtitle in the name unless another track already has it
+            #   and no "Unknown Artist - " prefix, as fixtunes does
+            my $pfx  = $fa eq q{Unknown Artist} ? q{} : "$fa - ";
+            my $base = TuneUp::path_part("$pfx$tit", 200);
             my $file = "$dir/$base.mp3";
+            if ($files{lc $file} && $t->{subtitle}) {
+                $base = TuneUp::path_part("$pfx$tit ($t->{subtitle})", 200);
+                $file = "$dir/$base.mp3";
+            }
             if ($files{lc $file}) {
                 my $b2 = $base . (($discs > 1 && $t->{disc}) ? " (Disc $t->{disc})" : q{});
                 $file = "$dir/$b2.mp3";
@@ -1222,11 +1282,12 @@ sub write_tags ($file, $t, $rating) {
     $mp3->{ID3v1}->remove_tag if exists $mp3->{ID3v1};
     my $id3 = $mp3->{ID3v2} // $mp3->new_tag('ID3v2');
     my $v4  = ($id3->version // 3) >= 4;
+    my $enc = $v4 ? 3 : 1;                               # UTF-8 in v2.4, UTF-16 in v2.3: any script
     my $ids = $id3->get_frame_ids;
     for my $f (keys %$ids) {
         next
             unless $f
-            =~ /^(?:TIT2|TPE1|TPE2|TALB|TCON|TYER|TDRC|TRCK|TPOS|TCMP|TPUB|COMM|POPM|TXXX)/;
+            =~ /^(?:TIT2|TIT3|TPE1|TPE2|TALB|TCON|TYER|TDRC|TRCK|TPOS|TCMP|TPUB|COMM|POPM|TXXX)/;
         if ($f =~ /^TXXX/) {
             my $x = $id3->get_frame($f);
             next unless ref $x && ($x->{Description} // q{}) =~ /^(?:CATALOGNUMBER|YTID)$/i;
@@ -1237,18 +1298,18 @@ sub write_tags ($file, $t, $rating) {
         }
         $id3->remove_frame($f);
     }
-    $id3->add_frame('TIT2',                $t->{title})                    if length $t->{title};
-    $id3->add_frame('TPE1',                $t->{artist})                   if length $t->{artist};
-    $id3->add_frame('TPE2',                $t->{aartist})                  if length $t->{aartist};
-    $id3->add_frame('TALB',                $t->{album})                    if length $t->{album};
-    $id3->add_frame('TCON',                join("\x{0}", @{$t->{genres}})) if @{$t->{genres}};
-    $id3->add_frame($v4 ? 'TDRC' : 'TYER', $t->{year})                     if length $t->{year};
-    $id3->add_frame('TRCK',                $t->{track})                    if length $t->{track};
-    $id3->add_frame('TPOS',                $t->{disc})                     if length $t->{disc};
-    $id3->add_frame('TCMP',                '1')                            if $t->{comp};
-    $id3->add_frame('TPUB',                $t->{label})                    if length $t->{label};
-    $id3->add_frame('TXXX', 0, 'CATALOGNUMBER', $t->{catalog}) if length $t->{catalog};
-    $id3->add_frame('COMM', 'eng', q{}, $t->{comment})         if length $t->{comment};
+    $id3->add_frame('TIT2', $enc, $t->{title})                    if length $t->{title};
+    $id3->add_frame('TPE1', $enc, $t->{artist})                   if length $t->{artist};
+    $id3->add_frame('TPE2', $enc, $t->{aartist})                  if length $t->{aartist};
+    $id3->add_frame('TALB', $enc, $t->{album})                    if length $t->{album};
+    $id3->add_frame('TCON', $enc, join("\x{0}", @{$t->{genres}})) if @{$t->{genres}};
+    $id3->add_frame($v4 ? 'TDRC' : 'TYER', $enc, $t->{year})      if length $t->{year};
+    $id3->add_frame('TRCK',                $enc, $t->{track})     if length $t->{track};
+    $id3->add_frame('TPOS',                $enc, $t->{disc})      if length $t->{disc};
+    $id3->add_frame('TCMP',                $enc, '1')             if $t->{comp};
+    $id3->add_frame('TPUB',                $enc, $t->{label})     if length $t->{label};
+    $id3->add_frame('TXXX', $enc, 'CATALOGNUMBER', $t->{catalog}) if length $t->{catalog};
+    $id3->add_frame('COMM', $enc, 'eng', q{}, $t->{comment})      if length $t->{comment};
     $id3->add_frame('POPM', 'Windows Media Player 9 Series', TuneUp::stars_to_popm($rating), 0)
         if $rating;
     my $ok = eval {$id3->write_tag; 1};
@@ -1313,7 +1374,11 @@ sub load_applied {
 
 # Signature of the tags we would write, so unchanged files are skipped on re-runs
 sub tag_sig ($p) {
-    return Digest::MD5::md5_hex($JSON->encode([$p->{tags}, $p->{rating}]));
+    my $j = $JSON->encode([$p->{tags}, $p->{rating}]);
+
+    # Beyond Latin-1: re-written once since tags became UTF-8 (2026-12-13)
+    $j .= "utf8" if $j =~ /[\xc4-\xf4][\x80-\xbf]/ && $j =~ /[^\x00-\x7f]/;
+    return Digest::MD5::md5_hex($j);
 }
 
 # Copy/convert and tag every planned file, in parallel workers
@@ -1324,6 +1389,21 @@ sub cmd_apply {
     my $stamp   = strftime('%Y%m%d-%H%M%S', localtime);
     my @kids;
     make_path("$DB/applied");
+    # Renames first, serially, through a temporary name: two tracks that
+    #   trade names ("Song" and "Song (Live)") cannot overwrite each other
+    my @mv;
+    for my $p (@$plan) {
+        my $prev = ($done->{$p->{src}} // [q{}])->[0];
+        next unless $prev && $prev ne $p->{dest} && -e encode('UTF-8', $prev);
+        my $tmp = "$prev.mv$$";
+        push @mv, [$tmp, $p->{dest}] if rename(encode('UTF-8', $prev), encode('UTF-8', $tmp));
+    }
+    for my $m (@mv) {
+        make_path(encode('UTF-8', dirname($m->[1])));
+        rename(encode('UTF-8', $m->[0]), encode('UTF-8', $m->[1]))
+            or warn "rename $m->[0]: $!\n";
+    }
+    note "renamed " . scalar(@mv) . " files";
     note "applying " . scalar(@$plan) . " files with $workers workers";
     for my $w (0 .. $workers - 1) {
         my $pid = fork() // die "fork: $!";
@@ -1377,6 +1457,18 @@ sub cmd_rhythmbox {
     my %map;
     for my $p (@$plan) {
         $map{$_} = $p->{dest} for @{$p->{members}};
+    }
+
+    # Every library path a source has had maps to where it is now, so
+    #   playlists made against the library follow its renames
+    my %now = map {$_->{src} => $_->{dest}} @$plan;
+    for my $f (sort glob("$DB/applied/*.tsv")) {
+        open(my $ah, '<:utf8', $f) or next;
+        while (my $l = <$ah>) {
+            chomp $l;
+            my ($s, $d) = split /\t/, $l;
+            $map{$d} //= $now{$s} if defined $d && $now{$s} && $d ne $now{$s};
+        }
     }
     my $rbdir = "$HOME/.local/share/rhythmbox";
     open(my $out, '>:utf8', "$DB/rhythmdb.xml") or die;
@@ -1437,8 +1529,8 @@ sub cmd_rhythmbox {
     close $in;
     my $miss = 0;
     $pl =~ s{<location>file://([^<]+)</location>}{
-        my $old = decode('UTF-8', uri_unescape($1)) =~ s/&amp;/&/gr =~ s/&apos;/'/gr;
-        my $new = $map{$old};
+        my $old = decode('UTF-8', uri_unescape($1)) =~ s/&amp;/&/gr =~ s/&apos;/'/gr =~ s/&quot;/"/gr;
+        my $new = $map{$old} // (-e encode('UTF-8', $old) ? $old : undef);
         $miss++ unless $new;
         "<location>" . xq(file_uri($new // $old)) . "</location>"
     }ge;
@@ -1561,9 +1653,13 @@ tuneup - Rebuild a clean, de-duplicated, consistently tagged music library
 The successor to fixtunes.  Sources are never modified: the new library is
 built by copying.  Audio hashes come from ft-hash.  Naming:
 
-  library/Artist/Album (Year)/Artist - Title (Subtitle).mp3
+  library/Album Artist/Album (Year)/Album Artist - Title.mp3
   library/Artist/Singles/Artist - Title.mp3
   library/Compilations/Album (Year)/Track Artist - Title.mp3
+
+The subtitle goes in the file name, "Title (Subtitle)", only when another
+track in the folder already has the plain name.  Titles and albums are in
+Chicago title case (TuneUp::title_case), shared with fixtunes.
 
 Subalbum and subtitle are kept in the tags as "Album --- Subalbum" and
 "Title --- Subtitle".  The comment holds "Key: value" lines (YTID, Label,

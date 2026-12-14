@@ -22,7 +22,8 @@ our @GENRES = (
     'Jazz',              'Classical',         'New Age',           'Soundtrack',
     'Children',          'Comedy',            'Spoken Word',       'Holiday',
     'Holiday/Christmas', 'Holiday/Halloween', 'Holiday/Patriotic', 'Haunt',
-    'Haunt/Background',  'Haunt/SFX',         'Haunt/Radio Ad',
+    'Haunt/Background',  'Haunt/SFX',         'Haunt/Radio Ad',    'AI',
+    'AI/Pop',            'AI/Electronic',     'AI/Comedy',         'AI/Country',
 );
 
 # Genre token rules, first match wins: [regex, canonical genre]
@@ -73,9 +74,6 @@ our @GENRE_RULES = (
     [qr/rock|rock'?n'?roll|rockabilly|surf|southern|instrumental/i,         'Rock'],
 );
 
-# Words left lowercase in titles unless first, last, or after a break
-our %SMALL = map {$_ => 1} qw/a an and as at but by for from in into nor of on or over
-    per the to vs via with/;
 
 # Known record labels, used to spot label/catalog noise in album names
 our $LABELS = qr/(?:Atlantic|Columbia|EMI|Polydor|Polygram|PolyGram|Mercury|Reprise|Epic|Capitol
@@ -155,27 +153,93 @@ sub keep_caps ($w) {
     return 0;
 }
 
+# Title case, Chicago Manual of Style (17th ed., 8.159), adapted for song titles:
+#   * Capitalize the first and last word, the first word after a colon, dash,
+#     "!", "?" or opening bracket, and the last word before a closing bracket.
+#   * Lowercase articles (a, an, the), coordinating conjunctions (and, but, or,
+#     nor, for), "to", "as", and prepositions of any length.
+#   * A preposition that can also be an adverb (up, on, out...) is capitalized
+#     when nothing follows for it to govern ("Come On Over", "Hold On to Me"),
+#     and lowercased when a noun phrase follows ("Walk on the Wild Side").
+#   * after/before/since/until/till are conjunctions before a subject pronoun
+#     ("Until You Come Back") and prepositions otherwise ("Until the End").
+#   * Hyphenated compounds capitalize each part ("Hip-Hop"), except small words
+#     ("Up-to-Date") and the part after a prefix such as re- or anti-.
+#   * Deliberate mixed case (iPhone, McCartney, AC/DC) is left alone; only
+#     all-lowercase or Capitalized words change, so the result is idempotent.
+our %ARTICLE = map {$_ => 1} qw/a an the/;
+our %CONJ    = map {$_ => 1} qw/and but or nor for/;
+our %PREP    = map {$_ => 1} qw/aboard about above across after against along amid among
+    around as at atop before behind below beneath beside besides between beyond by
+    despite down during except for from in inside into near of off on onto opposite out
+    outside over past per since than through throughout till to toward towards under
+    underneath until up upon versus via vs with within without/;
+our %PARTICLE = map {$_ => 1} qw/about across along around by down in off on out over
+    through up/;
+our %SUBCONJ  = map {$_ => 1} qw/after before since until till/;
+our %SUBJECT  = map {$_ => 1} qw/i you he she we they it i'm you're we're they're it's
+    i've you've we've they've i'll you'll we'll they'll i'd you'd he's she's/;
+# Name particles and contractions left exactly as written: "Chris de Burgh",
+#   "Guns N' Roses", "Wendy O. Williams", "Viva la Vida"
+our %KEEP     = map {$_ => 1} qw/da de del della der des di du la le n o van von y/;
+our %PREFIX   = map {$_ => 1} qw/anti co de mid multi non post pre re semi sub un/;
+our %SMALL    = (%ARTICLE, %CONJ, %PREP);
+
+# Capitalize a word's first letter, leaving the rest alone
+sub _cap ($w) {
+    return $w =~ s/^([^\p{L}\p{N}]*)(\p{Ll})/$1\u$2/r;
+}
+
+# Case one hyphen-free word core; $small says it should be lowercase
+sub _case_core ($core, $small) {
+    return lc $core   if $small  && $core eq ucfirst lc $core;
+    return _cap($core) if !$small && $core eq lc $core;
+    return $core;
+}
+
 # Title-case a string, Chicago style, leaving deliberate mixed case alone
 sub title_case ($s) {
     return $s unless length $s;
     my $letters = () = $s =~ /\p{L}/g;
     my $upper   = () = $s =~ /\p{Lu}/g;
-    my $shouty  = $letters > 6 && $upper / $letters > 0.85;
+    my $shouty  = $letters > 6 && $upper / $letters > 0.85 && $s =~ /\p{L}\s+\S*\p{L}/;    # one shouted word may be a name;
     my @w       = split / /, $s;
+    my @parts   = map {[/^([^\p{L}\p{N}]*)(.*?)([^\p{L}\p{N}]*)$/s]} @w;
     my $brk     = 1;
     for my $i (0 .. $#w) {
-        my ($pre, $core, $post) = $w[$i] =~ /^([^\p{L}\p{N}]*)(.*?)([^\p{L}\p{N}]*)$/s;
+        my ($pre, $core, $post) = @{$parts[$i]};
         if ($core eq q{}) {
-            $brk = 1 if $w[$i] =~ /[-:(\[\/]/;
+            $brk = 1 if $w[$i] =~ /[-:(\[\/!?]/;
             next;
         }
         $core = lc $core
             if $shouty && $core !~ /^[IVXLC]+$/ && $core !~ /^(?:[A-Z]\.){2,}$/;
-        my $small = $SMALL{lc $core} && !$brk && $pre !~ /[(\[]/ && $i < $#w;
-        $core  = lc $core      if $small  && $core eq ucfirst lc $core;
-        $core  = ucfirst $core if !$small && $core eq lc $core;
+        $core = uc $core if $core =~ /^(?:\p{L}\.)+\p{L}?$/;    # U.S.A.
+        my $lw   = lc $core;
+        if ($KEEP{$lw} && !$brk) {
+            $brk = 0;
+            next;
+        }
+        my $last = $i == $#w || $post =~ /[)\]]/;
+        my $next = $i < $#w ? lc($parts[$i + 1][1]) : q{};
+        $next = q{} if $post =~ /[-:,;!?)\]]/ || ($i < $#w && $parts[$i + 1][0] =~ /[(\[]/);
+        my $small = $SMALL{$lw} && !$brk && !$last && $pre !~ /[(\[]/;
+        $small = 0 if $small && $PARTICLE{$lw} && ($next eq q{} || ($SMALL{$next} && !$ARTICLE{$next}));
+        $small = 0 if $small && $SUBCONJ{$lw} && $SUBJECT{$next};
+        my @h = split /-/, $core, -1;
+        if (@h > 1 && $core !~ /^\d/) {
+            my $pfx = $PREFIX{lc $h[0]};
+            $h[0] = _case_core($h[0], $small);
+            for my $j (1 .. $#h) {
+                $h[$j] = _case_core($h[$j], $pfx || ($SMALL{lc $h[$j]} && $j < $#h));
+            }
+            $core = join '-', @h;
+        }
+        else {
+            $core = _case_core($core, $small);
+        }
         $w[$i] = "$pre$core$post";
-        $brk   = $post =~ /[:!?]$/ ? 1 : 0;
+        $brk   = $post =~ /[:!?]$/ || $post =~ /[(\[]$/ ? 1 : 0;
     }
     return join q{ }, @w;
 }
@@ -240,19 +304,21 @@ sub split_title ($t) {
     my $year = q{};
     my @subs;
     $t = clean($t);
-    $t =~ s/^\d{1,3}\s*[-.]\s+(?=\S)//;           # leading track number
+    if ($t =~ s/\s+---\s+(.+)$//) {    # our own subtitle marker
+        push @subs, $1;
+    }
+    $t =~ s/^\d{1,3}\s*[-.]\s+(?=\S)//;                      # leading track number
     $t =~ s/^\d{2}\s+(?=\D)//;
-    $t =~ s/\.(?:mp3|m4a|ogg|wav|flac|wma)$//i;
-    $t =~ s/\s*#\w+//g;                           # hashtags
+    $t =~ s/(?:\.(?:mp3|m4a|ogg|wav|flac|wma))+$//i;         # one or more extensions
+    $t =~ s/-[A-Za-z0-9_-]{11}$// if $t =~ /[-_][A-Za-z0-9_]*\d[A-Za-z0-9_-]*$/;    # yt id suffix
+    $t =~ s/,?\s*www\.\S+\.(?:com|net|org|ru|info)\b//ig;    # download-site stamps
+    $t =~ s/\s*#\w+//g;                                      # hashtags
     $t =~ s/\s+-\s*$//;
 
     while ($t =~ /^(.+)\s+-\s+([^-]+)$/) {
         my ($head, $tail) = ($1, $2);
         last unless $tail =~ $JUNK_PAREN;
         $t = $head;
-    }
-    if ($t =~ s/\s+---\s+(.+)$//) {
-        push @subs, $1;
     }
     if ($t =~ s/\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring|with)\s+([^\)\]]+)[\)\]]//i) {
         $feat = $1;
@@ -284,6 +350,8 @@ sub split_title ($t) {
         splice(@subs, $i, 1);
     }
     @subs = grep {length && $_ !~ $JUNK_PAREN && lc ne 'audio' && lc ne 'video'} @subs;
+    my %seen;
+    @subs = grep {!$seen{lc $_}++} @subs;
     $sub  = join ' - ', @subs;
     return (clean($t), clean($sub), clean($feat), $year);
 }

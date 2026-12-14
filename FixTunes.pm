@@ -71,11 +71,30 @@ exit 0;
 package FixTunes;
 
 use Const::Fast;
+use TuneUp ();
+
+# Naming options, set by the caller (fixtunes) before analyze()
+#   (In BEGIN: this file returns early at run time when used as a module)
+our %OPT;
+BEGIN {
+    %OPT = (
+    artist_dir   => q{album},             # folder per album artist (album) or track artist (track)
+    compilations => q{Compilations},      # folder for various-artist albums; blank to file by artist
+    singles      => q{Singles},           # album folder for tracks with no album; blank for <No-Album>
+    unknown      => q{Unknown Artist},    # folder name when the artist is unknown (none in file names)
+    subtitle     => 0,                    # put "(subtitle)" in file names; else only on a clash
+    case_artists => 0,                    # title-case artist names too
+    split_parens => q{edition},           # "(...)" to subtitle: edition-like only, or all
+    trust_tags   => 1,                    # a tagged file's blank album etc. stay blank
+    );
+}
 
 BEGIN {
     const our @EXTS => qw/mp3 m4a ogg wav/;
     const our @ATTRS => qw/
         err
+        aartist
+        comp
         _album
         _artist
         _comment
@@ -132,8 +151,21 @@ sub analyze {
         oldtail => $oldtail,
         oldname => $oldname,
     };
+    #   A tagged file (it has a title tag) is trusted: the file name may fill
+    #   in its artist and title, but not an album, year, YTID or subtitle that
+    #   the tags left blank on purpose -- a single has no album.
+    my $tagged = $OPT{trust_tags} && length($m->{_title} // q{});
+    my %fromname = map {$_ => 1} qw/artist title oldextn oldtail oldname/;
     foreach my $attr (@FixTunes::ATTRS) {
-        $a->{$attr} = $m->{$attr} || $f->{$attr} || $d->{$attr} // q{};
+        my $fv = !$tagged || $fromname{$attr} ? $f->{$attr} : q{};
+
+        # A tagged file's name supplies an artist only if its title part is
+        #   the tagged title: "Finale - He's Back" is a title, not an artist
+        $fv = q{}
+            if $tagged
+            && $attr eq 'artist'
+            && lc($f->{title} // q{}) ne lc($m->{title} // q{});
+        $a->{$attr} = $m->{$attr} || $fv || $d->{$attr} // q{};
     }
 
     # Fix dumb stuff
@@ -250,10 +282,15 @@ sub analyze_fnam {
     while ($fnam =~ s/^(\d\d)(\s?)-\g{-1}// || $fnam =~ s/^(\d\d)\.(\s?)//) {$track = int($1)}
 
     # YouTube ID?  Extract and remove
-    my $ytid
-        = $fnam =~ s/\s\[([a-zA-Z0-9_-]{11})\]\.$extn$/.$extn/     ? $1
-        : $fnam =~ s/([^\s])-([a-zA-Z0-9_-]{11})\.$extn$/$1.$extn/ ? $2
-        :                                                            '';
+    #   A tight "-xxxxxxxxxxx" must look like an id, not "Serenade-prestissimo"
+    my $ytid = q{};
+    if ($fnam =~ s/\s\[([a-zA-Z0-9_-]{11})\]\.$extn$/.$extn/) {
+        $ytid = $1;
+    }
+    elsif ($fnam =~ m/[^\s]-([a-zA-Z0-9_-]{11})\.$extn$/ && TuneUp::ytid_like($1)) {
+        $ytid = $1;
+        $fnam =~ s/([^\s])-\Q$ytid\E\.$extn$/$1.$extn/;
+    }
 
     # Nospace delimiting:
     # if no spaces in the name, but there are underscores and dashes,
@@ -360,7 +397,7 @@ sub analyze_fnam {
         year     => $year,
         ytid     => $ytid,
     };
-    common_munge($f);
+    common_munge($f, 'name');
 
     # Return results
     return $f;
@@ -376,6 +413,17 @@ sub analyze_metadata {
         ; # Default: ParseData, ID3v2, ID3v1, ImageExifTool, CDDB_File, Inf, Cue, ImageSize, filename, LastResort
     my ($title, $track, $artist, $album, $comment, $year, $genre) = $mp3->autoinfo();
     my $oldtrack = $track;
+    my ($aartist, $comp) = (q{}, 0);
+    $mp3->get_tags();
+    if (my $v2 = $mp3->{ID3v2}) {
+        $aartist = $v2->get_frame(q{TPE2}) // q{};
+        $comp    = ($v2->get_frame(q{TCMP}) // q{}) =~ /^1/ ? 1 : 0;
+        $aartist = q{} if ref $aartist;
+
+        # The title is TIT2 alone: autoinfo appends a TIT3 subtitle, "Ukor, Yurabarber"
+        my $t2 = $v2->get_frame(q{TIT2});
+        $title = $t2 if defined $t2 && !ref $t2;
+    }
     ($track, $tracks) = parse_tracks($track) if $track;
 
     # Fields with underscore are "original" tag values,
@@ -383,6 +431,8 @@ sub analyze_metadata {
     my $m = {
         err      => q{},
         oldpath  => $path,
+        aartist  => $aartist,
+        comp     => $comp,
         oldextn  => q{},
         _album   => $album,
         _artist  => $artist,
@@ -405,7 +455,7 @@ sub analyze_metadata {
         year     => $year,
         ytid     => q{},
     };
-    common_munge($m);
+    common_munge($m, 'tag');
     return $m;
 }
 
@@ -427,7 +477,7 @@ sub analyze_metadata {
 #     c => comment
 #     n => track (just the first number if n/m)
 #     e => extension without the leading dot eg "mp3"
-#     H => head of library (eg /home/alice/Music)
+#     H => head of dest library (eg /home/alice/Music)
 #
 sub build_newpath {
     my $a        = shift;
@@ -438,12 +488,24 @@ sub build_newpath {
     # getting altered themselves.
     # We do this by double-%-ing them; which will get
     # put back at the last step below.
+    #   Folder artist (%a): "Compilations" for a various-artists album, else the
+    #   album artist (or the track artist, per $OPT{artist_dir}).  File artist
+    #   (%A): the track artist on a compilation, else the folder artist.
+    #   No album: the "Singles" folder, with no year.
+    my $tartist = $a->{artist} || $a->{aartist} || q{};
+    my $dartist = $OPT{artist_dir} eq 'track' ? $tartist : ($a->{aartist} || $tartist);
+    $dartist =~ y{/}{-};
+    my $comp   = $a->{comp} && $OPT{compilations};
+    my $fartist = $comp ? $tartist : $dartist;
+    $fartist = q{} if $fartist eq ($OPT{unknown} // q{}) || $fartist =~ m{^Unknown(?:\s+Artist)?$}i;
+    my $single = $OPT{singles} && !$a->{album};
     my $title    = $a->{title}    || '<Untitled>';
     my $subtitle = $a->{subtitle} || q{};
-    my $artist   = $a->{artist}   || '<Unknown>';
-    my $album    = $a->{album}    || '<No-Album>';
+    $title .= " ($subtitle)" if $subtitle && ($OPT{subtitle} || $a->{withsub});
+    my $artist = $comp ? $OPT{compilations} : ($dartist || $OPT{unknown} || '<Unknown>');
+    my $album  = $single ? $OPT{singles} : ($a->{album} || '<No-Album>');
     my $subalbum = $a->{subalbum} || q{};
-    my $year     = $a->{year}     || 0;
+    my $year     = $single ? 0 : ($a->{year} || 0);
     my $genre    = $a->{genre}    || q{};
     my $comment  = $a->{comment}  || q{};
     my $track    = $a->{track}    || 0;
@@ -466,7 +528,8 @@ sub build_newpath {
     $newpath                =~ s{\%t}{$title}g;
     $newpath                =~ s{\%i}{$subtitle}g;
     $newpath                =~ s{\%a}{$artist}g;
-    $a->{artist} ? $newpath =~ s{\%A}{$artist - }g : $newpath =~ s{\%A}{}g;
+    $fartist =~ s{\%}{\%\%}g;
+    $fartist ? $newpath =~ s{\%A}{$fartist - }g : $newpath =~ s{\%A}{}g;
     $newpath                =~ s{\%l}{$album}g;
     $a->{album} ? $newpath  =~ s{\%L}{ - $album}g  : $newpath =~ s{\%L}{}g;
     $newpath                =~ s{\%b}{$subalbum}g;
@@ -479,6 +542,20 @@ sub build_newpath {
     $newpath =~ s{\%H}{$newhead}g;
     $newpath =~ s{\%\%}{\%}g;        # Do after all token replacements
     $newpath =~ s{//}{/}g;           # Fix double slashes
+
+    # Make each part below the head a safe path component, as tuneup does:
+    #   no leading dots, no trailing dots or spaces, slashes made dashes
+    my $hd   = $template =~ m{\%H} && $newpath =~ m{^\Q$newhead\E/} ? "$newhead/" : q{};
+    my @part = split m{/}, substr($newpath, length $hd), -1;
+    for my $i (0 .. $#part) {
+        if ($i == $#part && $part[$i] =~ m{^(.+)\.([^.]+)$}) {
+            $part[$i] = TuneUp::path_part($1, 200) . ".$2";
+        }
+        else {
+            $part[$i] = TuneUp::path_part($part[$i]);
+        }
+    }
+    $newpath = $hd . join '/', @part;
 
     # Update values
     $a->{newpath} = $newpath;
@@ -494,7 +571,8 @@ sub build_newpath {
 # Cleanup and adjust attributes common to all methods.
 #   Applies fixes in-place to the hashref values.
 sub common_munge {
-    my $a = shift;
+    my $a   = shift;
+    my $src = shift // 'tag';    # where the values came from: tag or (file) name
 
     # Artist - remove "featuring..." etc
     if (   ($a->{artist} =~ s{\s+((feat\.?|featuring)\s.+?$)}{}i)
@@ -522,8 +600,14 @@ sub common_munge {
         $a->{subtitle} .= $2;
     }
 
-    # Parse "title (subtitle)" and cleanup
-    if ($a->{title} =~ s{\s\((.+?)\)$}{}) {
+    # Parse "title (subtitle)" and cleanup.  By default only an edition-like
+    #   parenthetical ("Live", "Remix", "Bonus Track") is a subtitle; others,
+    #   as in "Heavy Metal (We Salute You)", are part of the title.
+    if (   !$a->{subtitle}
+        && $a->{title} =~ m{\s\((.+?)\)$}
+        && ($OPT{split_parens} eq 'all' || $1 =~ $TuneUp::EDITION || $1 =~ $TuneUp::JUNK_PAREN))
+    {
+        $a->{title} =~ s{\s\((.+?)\)$}{};
         $a->{subtitle} = $1;
     }
     $a->{subtitle} = q{} if lc($a->{subtitle}) eq "audio";
@@ -564,28 +648,44 @@ sub common_munge {
         $a->{subalbum} .= $1;
     }
 
-    # Extract subalbum if in ()'s or []'s
-    while ($a->{album} =~ s{\s*[\(\[](.+?)[\)\]]\s*}{}g) {
+    # Extract subalbum if in ()'s or []'s; by default only edition-like ones,
+    #   so "(What's the Story) Morning Glory?" keeps its name
+    my @subs;
+    $a->{album} =~ s{\s*[\(\[](.+?)[\)\]]\s*}{
+        my $x = $1;
+        ($OPT{split_parens} eq 'all' || $x =~ $TuneUp::EDITION || $x =~ $TuneUp::JUNK_PAREN) ? do {push @subs, $x; ' '} : $&
+    }ge;
+    $a->{album} =~ s{\s+}{ }g;
+    for my $x (@subs) {
         $a->{subalbum} .= " - " if $a->{subalbum};
-        $a->{subalbum} .= $1;
+        $a->{subalbum} .= $x;
     }
 
     # Trim, Remove quotes, translate slashes
     foreach my $attr (qw/album subalbum artist composer title subtitle/) {
-        $a->{$attr} =~ s{^[\s\-]*(.+?)[\s\-]*$}{$1};   # Trim leading and trailing spaces and dashes
+        $a->{$attr} =~ s{^\s*(.+?)\s*$}{$1};           # Trim leading and trailing spaces
+        $a->{$attr} =~ s{^[\s\-]*(.+?)[\s\-]*$}{$1}    #   and dashes, in a file name ("-Silent-"
+            if $src eq 'name';                         #   as a tag is a title)
         $a->{$attr} =~ s{^''(.+?)''$}{$1};             # Remove ''double single'' quotes
         $a->{$attr} =~ s{^'(.+?)'$}{$1};               # Remove single quotes
         $a->{$attr} =~ s{^"(.+?)"$}{$1};               # Remove double quotes
         $a->{$attr} =~ y{/}{-};                        # Might be used in a filename
     }
 
-    # If the album begins with the artist and a delimiter, remove it
-    $a->{album} =~ s{\Q$a->{artist}\E\s*[:*|-]\s*}{}i;
+    # If the album parsed from a file name begins with the artist and a
+    #   delimiter, remove it.  A tagged album keeps its name.
+    $a->{album} =~ s{^\Q$a->{artist}\E\s*[:*|-]\s*}{}i
+        if $src eq 'name' && length $a->{artist};
 
     # Track prefix in title?
-    if ($a->{title} =~ s{^(\d\d)\s+}{}) {    # this removes it
+    #   Only when it agrees with the track tag, or there is none:
+    #   "22 Acacia Avenue" on track 3 is a title, not a track number
+    if (   $a->{title} =~ m{^(\d\d)\s+\S}
+        && (!$a->{track} || int($1) == int($a->{track})))
+    {
+        $a->{title} =~ s{^(\d\d)\s+}{};
         ($a->{track}, $a->{tracks}) = parse_tracks($1)
-            unless $a->{track};              # Unless we already read the track from the metatag
+            unless $a->{track};    # Unless we already read the track from the metatag
     }
 
     # Extension in title?  If so, remove it
@@ -601,14 +701,20 @@ sub common_munge {
     #   ***TODO: Reconcile with format m{YTID:\s$a->{ytid}\s};
     #   Also, GUIDs incorrectly match: {18e62602-2687-450a-8222-6fa9cf756a58}
     #     results in: YTID: -2687-450a-  {18e62602-2687-450a-8222-6fa9cf756a58}
-    if (  !$a->{ytid}
-        && $a->{comment} =~ m{\b([a-zA-Z0-9_-]{11})\b}i)
-    {
+    if (!$a->{ytid} && $a->{comment} =~ m{YTID:\s*([A-Za-z0-9_-]{11})\b}) {
         $a->{ytid} = $1;
+    }
+    if (!$a->{ytid} && $a->{comment} !~ m{^[\w-]+: }m) {    # not "Key: value" lines
+        my ($id) = grep {TuneUp::ytid_like($_)} $a->{comment} =~ m{(?<![\w-])([A-Za-z0-9_-]{11})(?![\w-])}g;
+        $a->{ytid} = $id if $id;
     }
 
     # Title-casing
-    $a->{artist}   = title_case($a->{artist});
+    #   Artist names are proper names: as tagged, they keep their own casing
+    #   (LOUDNESS, Sir Mix-A-Lot) unless all lowercase.  Parsed from a file
+    #   name, or with --case-artists, they are title-cased like titles.
+    $a->{artist} = title_case($a->{artist})
+        if $OPT{case_artists} || $src eq 'name';
     $a->{title}    = title_case($a->{title});
     $a->{subtitle} = title_case($a->{subtitle});
     $a->{album}    = title_case($a->{album});
@@ -699,6 +805,9 @@ sub dumb_stuff {
       $a->{album} = $album;
       $a->{title} = $title;
     }
+    
+    # Genre
+    $a->{genre} = q{} if $a->{genre} =~ m{^www?\.}i;
 }
 
 # Parses a track number as "3" or "3/14", where the latter includes the total tracks
@@ -723,28 +832,7 @@ sub set_tags {
     return $a->{err} = "Must provide 'newpath' to fix tags"
         if !$a->{newpath};
 
-    # Setup tags how we want them
-    my $w = {};
-    $w->{album} = $a->{album};
-    $w->{album} .= " --- $a->{subalbum}" if $a->{subalbum};
-    $w->{artist} = $a->{artist} || $a->{composer};
-    $w->{title}  = $a->{title};
-    $w->{title} .= " --- $a->{subtitle}" if $a->{subtitle};
-    $w->{year}    = $a->{year} || q{};                  # Don't set "0" as year
-    $w->{genre}   = $a->{genre};
-    $w->{comment} = $a->{comment};
-    $w->{comment} = "YTID: $a->{ytid}  $a->{comment}"
-        if $a->{ytid} && $a->{comment} !~ m{YTID:\s$a->{ytid}\s};
-    $w->{track} = $a->{track} || q{};                   # Don't set "0" as the track number
-    $w->{track} .= "/$a->{tracks}" if $a->{track} && $a->{tracks};
-
-    # Update any changed tags
-    my $tags = {};
-    foreach my $attr (qw/album artist comment genre title track year/) {
-        if ($w->{$attr} ne $a->{"_$attr"}) {
-            $tags->{$attr} = $w->{$attr};
-        }
-    }
+    my $tags = tag_changes($a);
     if (keys %$tags) {
         my $newpath8 = Encode::encode('UTF-8', $a->{newpath});
         my $mp3      = MP3::Tag->new($newpath8);
@@ -758,6 +846,36 @@ sub set_tags {
     return q{};
 }
 
+# The tags that differ from how we want them: {tag => new value}.
+#   Used by set_tags, and by test mode to report what would be re-tagged.
+sub tag_changes {
+    my $a = shift;
+
+    # Setup tags how we want them
+    my $w = {};
+    $w->{album} = $a->{album};
+    $w->{album} .= " --- $a->{subalbum}" if $a->{subalbum};
+    $w->{artist} = $a->{artist} || $a->{composer} || $a->{_artist} // q{};
+    $w->{title}  = $a->{title};
+    $w->{title} .= " --- $a->{subtitle}" if $a->{subtitle};
+    $w->{year}    = $a->{year} || q{};                  # Don't set "0" as year
+    $w->{genre}   = $a->{genre};
+    $w->{comment} = $a->{comment};
+    $w->{comment} = "YTID: $a->{ytid}  $a->{comment}"
+        if $a->{ytid} && $a->{comment} !~ m{YTID:\s*\Q$a->{ytid}\E(?:\s|$)};
+    $w->{track} = $a->{track} || q{};                   # Don't set "0" as the track number
+    $w->{track} .= "/$a->{tracks}" if $a->{track} && $a->{tracks};
+
+    # The changed tags
+    my $tags = {};
+    foreach my $attr (qw/album artist comment genre title track year/) {
+        if ($w->{$attr} ne ($a->{"_$attr"} // q{})) {
+            $tags->{$attr} = $w->{$attr};
+        }
+    }
+    return $tags;
+}
+
 # Make the filename safe for use on a bash/sh/csh etc shell
 sub shell_safe_filename {
     my $fnam = shift || q{};
@@ -765,20 +883,13 @@ sub shell_safe_filename {
     return "'$fnam'";
 }
 
-# Convert a string to Title Case
-#   Mostly per Chicago Manual of Style, but it doesn't have a full list of prepositions
+# Convert a string to Title Case, per the Chicago Manual of Style.
+#   Shared with tuneup: the rules are documented at TuneUp::title_case.
 sub title_case {
-    my $str   = shift;
-    my @words = split /\s+/, $str;
-    return q{} unless @words;
-
-    @words = map {$_ eq uc($_) ? $_ : lc($_) =~ /^(and|but|for|nor|the|a|an|of|on|in|with)$/i ? lc($_) : ucfirst(lc($_))} @words;
-
-    # Title-case first and last words only if lowercase
-    $words[0]  = ucfirst lc $words[0]  if $words[0] eq lc $words[0];
-    $words[-1] = ucfirst lc $words[-1] if $words[-1] eq lc $words[-1];
-
-    return join ' ', @words;
+    my $str = shift // q{};
+    $str =~ s{\s+}{ }g;
+    $str =~ s{^ | $}{}g;
+    return TuneUp::title_case($str);
 }
 
 1;

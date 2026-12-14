@@ -2,6 +2,7 @@
 $| = 1;
 
 # Rename this to "tuneup"?
+#  TODO:  Add an in-place fixup option, that fixes files without copy/moving them
 use v5.36;    # or later to get "unicode_strings" feature, plus strict, warnings
 use strict;
 use utf8;
@@ -10,6 +11,8 @@ use open     qw/:utf8/;
 use Encode   qw/decode encode/;
 use File::Find;
 use File::Path qw/make_path/;
+use FindBin;
+use lib $FindBin::RealBin;
 use FixTunes;
 use Getopt::Long qw/:config no_ignore_case bundling/;
 use Pod::Usage;
@@ -20,17 +23,36 @@ my $ngood   = 0;
 my $nconv   = 0;
 my $nwarns  = 0;
 my $nerrors = 0;
+my $nmoved  = 0;    # files whose path would change
+my $nretag  = 0;    # files whose tags would change
+my %claimed;        # lc new path => old path, to catch two files wanting one name
 
 my $LOGFILE;
+
+# YAML-quote a string
+sub yq {
+  my $str = shift;
+  # TODO: fix newlines within string ***
+  $str =~ s{'}{''}g;
+  return "'$str'";
+}
 
 #<<<
 my $opts = {};
 GetOptions($opts,
+            "artist-dir|a=s",
+            "case-artists",
+            "compilations=s",
+            "singles=s",
+            "split-parens=s",
+            "subtitle|s!",
+            "unknown=s",
             "convert|c",
             "force|f",
             "help|h",
             "move|m",
             "number|n",
+            "pattern|p=s",
             "test|t",
             "verbose|v",
     ) or pod2usage(-verbose => 0,
@@ -39,8 +61,17 @@ GetOptions($opts,
 pod2usage(-verbose => 0, -exitval => 0)
     if $opts->{help};
 #>>>
-my $srclib = $ARGV[0];
-my $dstlib = $ARGV[1];
+for my $o (qw/artist-dir case-artists compilations singles split-parens subtitle unknown/) {
+    $FixTunes::OPT{$o =~ y/-/_/r} = $opts->{$o} if defined $opts->{$o};
+}
+pod2usage(-verbose => 0, -exitval => 22, -message => "*** --artist-dir is album or track")
+    if $FixTunes::OPT{artist_dir} !~ m{^(?:album|track)$};
+pod2usage(-verbose => 0, -exitval => 22, -message => "*** --split-parens is edition or all")
+    if $FixTunes::OPT{split_parens} !~ m{^(?:edition|all)$};
+my $srclib   = $ARGV[0];
+my $dstlib   = $ARGV[1];
+my $template = $opts->{pattern} || '%H/%a/%l%Y/%A%t.%e';
+
 die "*** Usage:  fixtunes [options] SOURCE-LIB DEST-LIB\n"
     unless $srclib && $dstlib;
 
@@ -67,6 +98,7 @@ say $LOGFILE "- dst-lib: $dstlib";
 say "Log is $logname";
 
 # Process all files
+say "Testing, new files will not be created" if $opts->{test};
 find(\&process_file, $srclib);
 
 # Done
@@ -74,7 +106,9 @@ my $t9 = time();
 say $LOGFILE "- end-time: " . strftime('%Y-%m-%d %H-%M-%S', localtime($t9));
 close $LOGFILE;
 
-say "\nDuration: " . ($t9 - $t0) . " sec";
+say "\nFiles: $nfiles, would " . ($opts->{test} ? q{} : 'and did ')
+    . "rename: $nmoved, re-tag: $nretag, warnings: $nwarns, errors: $nerrors";
+say "Duration: " . ($t9 - $t0) . " sec";
 exit 0;
 
 # ------- o -------
@@ -83,10 +117,10 @@ sub logit {
     my $a = shift;
 
     say $LOGFILE "# $nfiles";
-    say $LOGFILE "- oldpath: ", $a->{oldpath};
-    say $LOGFILE "  newpath: ", $a->{newpath} if $a->{newpath};
+    say $LOGFILE "- oldpath: ", yq $a->{oldpath};
+    say $LOGFILE "  newpath: ", yq $a->{newpath} if $a->{newpath};
     if ($a->{err}) {
-        say $LOGFILE "  err:  ", $a->{err};
+        say $LOGFILE "  err:  ", yq $a->{err};
         say "\n  Old: $a->{oldpath}";
         say "  New: $a->{newpath}" if $a->{newpath};
         say "  WARN $a->{err}";
@@ -97,14 +131,26 @@ sub logit {
         next if $attr =~ m{^old};
         next if $attr =~ m{^new};
         next if $attr =~ m{^_};
-        say $LOGFILE "  $attr: ", $a->{$attr} // q{};
+        say $LOGFILE "  $attr: ", yq($a->{$attr}) // q{};
     }
     print "  #$nfiles ok:$ngood cvt:$nconv warn:$nwarns err:$nerrors  \r";
     if ($opts->{verbose}) {
         say "";
         say "  Old: $a->{oldpath}";
-        say "  New: $a->{newpath}";
+        say $opts->{test} ? " Test: $a->{newpath}" 
+                          : "  New: $a->{newpath}";
     }
+}
+
+# Is this new path already used by some other file, on disk or earlier in this run?
+sub taken {
+    my ($newpath, $oldpath) = @_;
+    my $c = $claimed{lc $newpath};
+    return 1 if defined $c && $c ne $oldpath;
+    my @n = stat(encode('UTF-8', $newpath));
+    return 0 unless @n;
+    my @o = stat(encode('UTF-8', $oldpath));
+    return !(@o && $o[0] == $n[0] && $o[1] == $n[1]);
 }
 
 sub process_file {
@@ -131,7 +177,22 @@ sub process_file {
     # Construct the new path per a template (***TODO: get the template from config or cli)
     $a->{newhead} = $dstlib;
     $a->{newextn}  = $opts->{convert} ? "mp3" : $a->{oldextn};
-    my $newpath = $a->{newpath} = FixTunes::build_newpath($a);
+    my $newpath = $a->{newpath} = FixTunes::build_newpath($a, $template);
+
+    # Name taken by another file?  Then put the subtitle in the name, as in
+    #   "Song (Live).mp3" beside "Song.mp3"
+    if ($a->{subtitle} && taken($newpath, $oldpath)) {
+        $a->{withsub} = 1;
+        $newpath = $a->{newpath} = FixTunes::build_newpath($a, $template);
+    }
+    delete $a->{withsub};
+
+    # Still taken, and this file already carries a "(2)"-style number for it?
+    #   Keep that, as tuneup numbers such clashes the same way
+    if (taken($newpath, $oldpath) && $newpath =~ m{^(.+)\.([^./]+)$}) {
+        my ($stem, $ext) = ($1, $2);
+        $newpath = $a->{newpath} = $oldpath if $oldpath =~ m{^\Q$stem\E \(\d+\)\.\Q$ext\E$};
+    }
 
     # Does newpath already exist?
     # If so, and numbering (not overwriting), add an increment number
@@ -144,6 +205,14 @@ sub process_file {
             $newpath = "$lead." . ++$i . ".$ext";
         }
         $a->{newpath} = $newpath if $i > 1;
+    }
+
+    $claimed{lc $newpath} = $oldpath;
+    ++$nmoved if $newpath ne $oldpath;
+    my $retag = FixTunes::tag_changes($a);
+    if (keys %$retag) {
+        ++$nretag;
+        $a->{retag} = join ', ', map {"$_=$retag->{$_}"} sort keys %$retag;
     }
 
     # Just testing...
@@ -221,14 +290,31 @@ fixtunes - Perform mass corrections to an entire music library
  fixtunes [options] SRCLIB NEWLIB
 
  Options:
-  -c    --convert    Convert all to MP3
-  -f    --force      Force removal of old files
-  -h    --help       Show this help
-  -m    --move       Move music files instead of copying them.
-                       This is faster but riskier.  Default is to copy.
-  -t    --test       Run in test mode, show what would happen but don't do it.
-  -v    --verbose    Show more output
-  -n    --number     Number duplicate result files, default is to overwrite
+  -a  --artist-dir D   Artist folder from the album artist (album, default)
+                         or the track artist (track)
+      --case-artists   Title-case tagged artist names too (default: leave
+                         them as tagged, "k.d. lang"; names parsed from
+                         file names are always title-cased)
+      --compilations N Folder for various-artist albums (default Compilations;
+                         '' files them under their album artist)
+      --singles N      Album folder for tracks with no album, no year
+                         (default Singles; '' gives <No-Album>)
+      --split-parens P Which "Title (...)" become subtitles: edition-like
+                         ones such as Live, Remix, Bonus Track (edition,
+                         default), or every one (all)
+  -s  --subtitle       Put the subtitle in file names, "Title (Live).mp3".
+                         Default: no, unless two files would share a name
+      --unknown N      Artist folder when unknown (default Unknown Artist);
+                         file names then have no "artist - " prefix
+  -c  --convert    Convert all to MP3
+  -f  --force      Force removal of old files
+  -h  --help       Show this help
+  -m  --move       Move music files instead of copying them.
+                     This is faster but riskier.  Default is to copy.
+  -p  --pattern P  Destination renaming pattern, default %H/%a/%l%Y/%A%t.%e
+  -n  --number     Number duplicate result files, default is to overwrite
+  -t  --test       Run in test mode, show what would happen, but no do it.
+  -v  --verbose    Show more output
 
  Arguments:
   SRCLIB  Required.  Path to the music library to be corrected.
@@ -239,6 +325,29 @@ fixtunes - Perform mass corrections to an entire music library
           This path should identify a directory; if the
           directory does not exist it will be created.
           Example:  /home/alice/SortedMusic
+          
+ Pattern Tokens:
+     %% => literal '%'
+     %t => title
+     %i => subtitle
+     %a => artist
+     %A => "artist - " or blank if unknown
+     %l => album
+     %L => " - album" or blank if unknown
+     %b => subalbum
+     %y => year
+     %Y => " (year)" or blank if none
+     %g => genre
+     %c => comment
+     %n => track (just the first number if n/m)
+     %e => extension without the leading dot eg "mp3"
+     %H => head of dest library (eg /home/alice/Music)
+
+
+ Capitalization:
+     Titles, subtitles and albums are put in title case per the Chicago
+     Manual of Style; the rules are listed at TuneUp::title_case.  The same
+     routine is used by tuneup, so the two tools agree.
 
 =head1 DESCRIPTION
 

@@ -26,7 +26,7 @@ my @fnams = (
     },
     {   test     => "Format A—B (YYYY)/kk.T.x",
         in       => q{ZZ Top—Afterburner (1985)/04.Rough Boy.mp3},
-        newname  => q{ZZ Top - Afterburner - Rough Boy.mp3},
+        newname  => q{ZZ Top - Rough Boy - Afterburner.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "Afterburner",
@@ -40,7 +40,7 @@ my @fnams = (
     },
     {   test     => "Format A — B (YYYY)/kk.T.x",
         in       => q{ZZ Top — Afterburner (1985)/04.Rough Boy.mp3},
-        newname  => q{ZZ Top - Afterburner - Rough Boy.mp3},
+        newname  => q{ZZ Top - Rough Boy - Afterburner.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "Afterburner",
@@ -54,7 +54,7 @@ my @fnams = (
     },
     {   test     => "Format A -- B (YYYY)/kk.T.x",
         in       => q{ZZ Top -- Afterburner (1985)/04.Rough Boy.mp3},
-        newname  => q{ZZ Top - Afterburner - Rough Boy.mp3},
+        newname  => q{ZZ Top - Rough Boy - Afterburner.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "Afterburner",
@@ -68,7 +68,7 @@ my @fnams = (
     },
     {   test     => "Format A--B (YYYY)/kk.T.x",
         in       => q{ZZ Top--Afterburner (1985)/04.Rough Boy.mp3},
-        newname  => q{ZZ Top - Afterburner - Rough Boy.mp3},
+        newname  => q{ZZ Top - Rough Boy - Afterburner.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "Afterburner",
@@ -82,7 +82,7 @@ my @fnams = (
     },
     {   test     => "Format A - B (YYYY)/kk.T.x",
         in       => q{ZZ Top - Afterburner (1985)/04.Rough Boy.mp3},
-        newname  => q{ZZ Top - Afterburner - Rough Boy.mp3},
+        newname  => q{ZZ Top - Rough Boy - Afterburner.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "Afterburner",
@@ -97,7 +97,7 @@ my @fnams = (
 
     {   test     => "Format A—B/kk.T.x",
         in       => q{ZZ Top—Afterburner/06.Planet Of Women.mp3.mp3},
-        newname  => q{ZZ Top - Afterburner - Planet of Women.mp3},
+        newname  => q{ZZ Top - Planet of Women - Afterburner.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "Afterburner",
@@ -111,7 +111,7 @@ my @fnams = (
     },
     {   test     => "Format A — B/kk.T.x",
         in       => q{ZZ Top — Afterburner/06.Planet Of Women.mp3.mp3},
-        newname  => q{ZZ Top - Afterburner - Planet of Women.mp3},
+        newname  => q{ZZ Top - Planet of Women - Afterburner.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "Afterburner",
@@ -125,7 +125,7 @@ my @fnams = (
     },
     {   test     => "Format A -- B/kk.T.x",
         in       => q{ZZ Top -- Afterburner/06.Planet Of Women.mp3.mp3},
-        newname  => q{ZZ Top - Afterburner - Planet of Women.mp3},
+        newname  => q{ZZ Top - Planet of Women - Afterburner.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "Afterburner",
@@ -139,7 +139,7 @@ my @fnams = (
     },
     {   test     => "Format A--B/kk.T.x",
         in       => q{ZZ Top--Afterburner/06.Planet Of Women.mp3.mp3},
-        newname  => q{ZZ Top - Afterburner - Planet of Women.mp3},
+        newname  => q{ZZ Top - Planet of Women - Afterburner.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "Afterburner",
@@ -153,7 +153,7 @@ my @fnams = (
     },
     {   test     => "Format A - B/kk.T.x",
         in       => q{ZZ Top - Afterburner/06.Planet Of Women.mp3.mp3},
-        newname  => q{ZZ Top - Afterburner - Planet of Women.mp3},
+        newname  => q{ZZ Top - Planet of Women - Afterburner.mp3},
         err      => q{},
         artist   => "ZZ Top",
         album    => "Afterburner",
@@ -319,7 +319,7 @@ foreach my $t (@fnams) {
     my $a = FixTunes::analyze_fnam($t->{in});
     $a->{newhead} = q{};
     $a->{newextn} = "mp3";
-    FixTunes::build_newpath($a, '%A%L%t.%e');
+    FixTunes::build_newpath($a, '%A%t%L.%e');
 
     is($a->{err}, $t->{err}, "Path $tnum - errvalue - $tag");
     if ($t->{err}) {

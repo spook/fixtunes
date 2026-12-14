@@ -41,14 +41,14 @@ my @fnams = (
     {   test    => "Multiple track numbers, artist-album-title, double suffix",
         oldname =>
             q{00 - 09 - James Horner - The Perfect Storm - There's No Goodbye... Only Love.mp3.mp3},
-        newname => q{James Horner - The Perfect Storm - There's No Goodbye... Only Love.mp3},
+        newname => q{James Horner - There's No Goodbye... Only Love - The Perfect Storm.mp3},
         ytid    => q{},
         track   => 9,
         err     => q{},
     },
     {   test    => "double track plus mixed case double suffix",
         oldname => q{00 - 01 - James Horner - The Perfect Storm - Coming Home From The Sea.MP3.mP3},
-        newname => q{James Horner - The Perfect Storm - Coming Home From the Sea.mp3},
+        newname => q{James Horner - Coming Home from the Sea - The Perfect Storm.mp3},
         ytid    => q{},
         track   => 1,
         err     => q{},
@@ -135,7 +135,7 @@ my @fnams = (
     {   test    => "title： album - artist format with utf-8 colon delimiter",
         oldname =>
             q{00 - Ori and the Will of the Wisps： Original Soundtrack (Full Album) - Gareth Coker [eCbyqm9jcBA].mp3.mp3},
-        newname => q{Gareth Coker - Original Soundtrack - Ori and the Will of the Wisps.mp3}
+        newname => q{Gareth Coker - Ori and the Will of the Wisps - Original Soundtrack.mp3}
         ,    # note the utf-8 colon
         ytid  => q{eCbyqm9jcBA},
         track => 0,
@@ -152,7 +152,7 @@ my @fnams = (
     },
     {   test    => "Format: title (From 'album')",
         oldname => q{00 - Arctic Refugees (From 'Our Planet')-w5KStDccnlE.mp3.mp3},
-        newname => q{Our Planet - Arctic Refugees.mp3},
+        newname => q{Arctic Refugees - Our Planet.mp3},
         ytid    => q{w5KStDccnlE},
         track   => 0,
         err     => q{},
@@ -208,7 +208,7 @@ my @fnams = (
     },
     {   test    => "Treat OST as a delimiter, and flip to 'artist - album', if one part",
         oldname => q{00 - The Dark Knight OST A Little Push-9JLzndpY8RI.mp3.mp3},
-        newname => q{The Dark Knight OST - A Little Push.mp3},
+        newname => q{A Little Push - The Dark Knight OST.mp3},
         ytid    => q{9JLzndpY8RI},
         track   => 0,
         err     => q{},
@@ -227,7 +227,7 @@ foreach my $t (@fnams) {
     my $a   = FixTunes::analyze_fnam($t->{oldname});
     $a->{newhead} = q{};
     $a->{newextn} = "mp3";
-    FixTunes::build_newpath($a, '%A%L%t.%e');  # With this template, newname & newpath are the same
+    FixTunes::build_newpath($a, '%A%t%L.%e');  # With this template, newname & newpath are the same
 
     is($a->{err}, $t->{err}, "Name $tnum - errvalue - $tag");
     if ($t->{err}) {
