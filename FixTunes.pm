@@ -157,6 +157,11 @@ sub analyze {
     #   the tags left blank on purpose -- a single has no album.
     my $tagged = $OPT{trust_tags} && length($m->{_title} // q{});
     my %fromname = map {$_ => 1} qw/artist title oldextn oldtail oldname/;
+
+    # The Compilations, Unknown Artist or Various Artists folder is not an artist
+    $f->{artist} = q{}
+        if grep {length && lc($f->{artist} // q{}) eq lc} $OPT{compilations} // q{},
+        $OPT{unknown} // q{}, 'Various Artists', 'Unknown Artist', 'Unknown';
     foreach my $attr (@FixTunes::ATTRS) {
         my $fv = !$tagged || $fromname{$attr} ? $f->{$attr} : q{};
 
@@ -521,6 +526,9 @@ sub build_newpath {
     my $track    = $a->{track}    || 0;
     my $extn     = $a->{newextn} // $a->{oldextn} // '.zzz';    # Can be blank extension
     my $newhead  = $a->{newhead} || q{SOMEHEAD};
+    # A slash in a value is a dash in the path ("AC/DC" files under "AC-DC");
+    #   the tags keep the slash
+    y{/}{-} for $title, $subtitle, $artist, $album, $subalbum, $fartist;
     $title    =~ s{\%}{\%\%}g;
     $subtitle =~ s{\%}{\%\%}g;
     $artist   =~ s{\%}{\%\%}g;
@@ -679,7 +687,6 @@ sub common_munge {
         $a->{$attr} =~ s{^''(.+?)''$}{$1};             # Remove ''double single'' quotes
         $a->{$attr} =~ s{^'(.+?)'$}{$1};               # Remove single quotes
         $a->{$attr} =~ s{^"(.+?)"$}{$1};               # Remove double quotes
-        $a->{$attr} =~ y{/}{-};                        # Might be used in a filename
     }
 
     # If the album parsed from a file name begins with the artist and a
@@ -879,6 +886,12 @@ sub tag_changes {
     # The changed tags
     my $tags = {};
     foreach my $attr (qw/album artist comment genre title track year/) {
+
+        # "Untitled" and "Untitled (2)" are file-name stand-ins for no title
+        next
+            if $attr eq 'title'
+            && !length($a->{_title} // q{})
+            && $w->{title} =~ m{^Untitled(?: \(\d+\))?$}i;
         if ($w->{$attr} ne ($a->{"_$attr"} // q{})) {
             $tags->{$attr} = $w->{$attr};
         }

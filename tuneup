@@ -458,7 +458,7 @@ sub parse_one ($c) {
         $rec->{subalbum} = q{};
         $rec->{year}     = $o->{year} if length $o->{year};
     }
-    if (my $o = overrides()->{$ytid}) {
+    if (my $o = (length $ytid && overrides()->{$ytid}) || overrides()->{$p}) {
         $rec->{$_} = $o->{$_} for qw/artist title subtitle album year/;
         $rec->{$_} = TuneUp::title_case($rec->{$_}) for qw/title subtitle album/;
         $rec->{subtitle} ||= 'Instrumental' if $p =~ /instrumental/i;
