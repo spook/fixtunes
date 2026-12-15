@@ -101,6 +101,22 @@ sub overrides {
     return \%OVR;
 }
 
+# Per-album tag overrides from db/album-overrides.tsv:
+#   artist, album as tagged, album to use, year (optional)
+my %AOVR;
+
+sub album_overrides {
+    return \%AOVR if %AOVR;
+    open(my $fh, "<:utf8", "$DB/album-overrides.tsv") or return \%AOVR;
+    while (my $l = <$fh>) {
+        chomp $l;
+        next if $l =~ /^#/ || $l !~ /\S/;
+        my ($ar, $old, $new, $yr) = split /\t/, $l, -1;
+        $AOVR{TuneUp::key($ar)}{TuneUp::key($old)} = {album => $new, year => $yr // q{}};
+    }
+    return \%AOVR;
+}
+
 # Read a JSON-lines file into an array of hashrefs
 sub read_jsonl ($file) {
     my @r;
@@ -437,6 +453,11 @@ sub parse_one ($c) {
         composer => $d->{composer},
     };
     #>>>
+    if (my $o = album_overrides()->{TuneUp::key($rec->{aartist} || $rec->{artist})}{TuneUp::key($rec->{album})}) {
+        $rec->{album}    = $o->{album};
+        $rec->{subalbum} = q{};
+        $rec->{year}     = $o->{year} if length $o->{year};
+    }
     if (my $o = overrides()->{$ytid}) {
         $rec->{$_} = $o->{$_} for qw/artist title subtitle album year/;
         $rec->{$_} = TuneUp::title_case($rec->{$_}) for qw/title subtitle album/;
@@ -792,6 +813,15 @@ sub cmd_plan {
     }
     for my $k (keys %acount) {
         $WHOLE{$k} = 1 if ($mb->{$k} && $mb->{$k}{name}) || $acount{$k} >= 8;
+    }
+
+    # Known acts, for fixtunes to name compilation tracks the same way
+    my %wname;
+    $WHOLE{TuneUp::key($_->{artist})} and $wname{TuneUp::key($_->{artist})} //= $_->{artist} for @$recs;
+    if (open(my $wf, ">:utf8", "$DB/whole-artists.txt")) {
+        say $wf "# Acts known to be one name; written by tuneup plan, read by fixtunes";
+        say $wf $_ for sort values %wname;
+        close $wf;
     }
 
     # Tags rotated by a bad YouTube parse: artist=title, album=artist, title=album
@@ -1167,11 +1197,18 @@ sub cmd_plan {
             } @$m
             )
         {
-            my $fa = $g->{comp} ? primary($t->{artist}) : $aa;
+            my $fa = $g->{comp} ? TuneUp::file_artist($t->{artist}, \%WHOLE) : $aa;
             $fa ||= 'Unknown Artist';
             # A subtitle with no title is the title
             ($t->{title}, $t->{subtitle}) = ($t->{subtitle}, q{})
                 if !length $t->{title} && length $t->{subtitle};
+            # A trailing edition-like "(Bonus Track)" is the subtitle, as fixtunes reads it
+            if (  !length $t->{subtitle}
+                && $t->{title} =~ m{^(.+?)\s\(([^()]+)\)$}
+                && ($2 =~ $TuneUp::EDITION || $2 =~ $TuneUp::JUNK_PAREN))
+            {
+                ($t->{title}, $t->{subtitle}) = ($1, $2);
+            }
             my $tit  = length $t->{title} ? $t->{title} : 'Untitled';
             # No subtitle in the name unless another track already has it
             #   and no "Unknown Artist - " prefix, as fixtunes does

@@ -47,6 +47,7 @@ GetOptions($opts,
             "split-parens=s",
             "subtitle|s!",
             "unknown=s",
+            "whole-artists=s",
             "convert|c",
             "force|f",
             "help|h",
@@ -64,6 +65,7 @@ pod2usage(-verbose => 0, -exitval => 0)
 for my $o (qw/artist-dir case-artists compilations singles split-parens subtitle unknown/) {
     $FixTunes::OPT{$o =~ y/-/_/r} = $opts->{$o} if defined $opts->{$o};
 }
+$FixTunes::OPT{whole} = $opts->{'whole-artists'} if defined $opts->{'whole-artists'};
 pod2usage(-verbose => 0, -exitval => 22, -message => "*** --artist-dir is album or track")
     if $FixTunes::OPT{artist_dir} !~ m{^(?:album|track)$};
 pod2usage(-verbose => 0, -exitval => 22, -message => "*** --split-parens is edition or all")
@@ -187,11 +189,18 @@ sub process_file {
     }
     delete $a->{withsub};
 
-    # Still taken, and this file already carries a "(2)"-style number for it?
-    #   Keep that, as tuneup numbers such clashes the same way
-    if (taken($newpath, $oldpath) && $newpath =~ m{^(.+)\.([^./]+)$}) {
+    # Two files want one name, and this one already carries tuneup's clash
+    #   suffix for it: "(subtitle)", "(Disc N)", "(2)", or several?  Keep it.
+    #   Also when the plain name is free only because its owner sits under a
+    #   suffixed name tuneup gave it: first come keeps the plain name there.
+    if ($newpath ne $oldpath && $newpath =~ m{^(.+)\.([^./]+)$}) {
         my ($stem, $ext) = ($1, $2);
-        $newpath = $a->{newpath} = $oldpath if $oldpath =~ m{^\Q$stem\E \(\d+\)\.\Q$ext\E$};
+        my $sub  = $a->{subtitle} ? qr{(?: \(\Q$a->{subtitle}\E\))?}i : qr{};
+        my $plain = $stem =~ s{ \(\Q$a->{subtitle}\E\)$}{}ir;
+        $newpath = $a->{newpath} = $oldpath
+            if $oldpath =~ m{^\Q$plain\E$sub(?: \(Disc \d+\))?(?: \(\d+\))?\.\Q$ext\E$}i
+            && $oldpath ne "$plain.$ext"
+            && (taken($newpath, $oldpath) || taken("$plain.$ext", $oldpath));
     }
 
     # Does newpath already exist?
@@ -310,6 +319,11 @@ fixtunes - Perform mass corrections to an entire music library
                          Default: no, unless two files would share a name
       --unknown N      Artist folder when unknown (default Unknown Artist);
                          file names then have no "artist - " prefix
+      --whole-artists F  Acts known to be one name, one per line (default
+                         ~/Music/db/whole-artists.txt, as tuneup writes it).
+                         A compilation track's file is named for its artist:
+                         a known act whole, two names as "A and B", three or
+                         more as the lead name only
   -c  --convert    Convert all to MP3
   -f  --force      Force removal of old files
   -h  --help       Show this help

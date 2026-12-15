@@ -226,18 +226,24 @@ sub title_case ($s) {
         my $small = $SMALL{$lw} && !$brk && !$last && $pre !~ /[(\[]/;
         $small = 0 if $small && $PARTICLE{$lw} && ($next eq q{} || ($SMALL{$next} && !$ARTICLE{$next}));
         $small = 0 if $small && $SUBCONJ{$lw} && $SUBJECT{$next};
-        my @h = split /-/, $core, -1;
-        if (@h > 1 && $core !~ /^\d/) {
-            my $pfx = $PREFIX{lc $h[0]};
-            $h[0] = _case_core($h[0], $small);
-            for my $j (1 .. $#h) {
-                $h[$j] = _case_core($h[$j], $pfx || ($SMALL{lc $h[$j]} && $j < $#h));
+        # Each part of "Title/End Credits" is a word of its own
+        my @s = split m{/}, $core, -1;
+        for my $k (0 .. $#s) {
+            my $sm = $k ? 0 : $small;
+            my @h  = split /-/, $s[$k], -1;
+            if (@h > 1 && $s[$k] !~ /^\d/) {
+                my $pfx = $PREFIX{lc $h[0]};
+                $h[0] = _case_core($h[0], $sm);
+                for my $j (1 .. $#h) {
+                    $h[$j] = _case_core($h[$j], $pfx || ($SMALL{lc $h[$j]} && $j < $#h));
+                }
+                $s[$k] = join '-', @h;
             }
-            $core = join '-', @h;
+            else {
+                $s[$k] = _case_core($s[$k], $sm);
+            }
         }
-        else {
-            $core = _case_core($core, $small);
-        }
+        $core = join '/', @s;
         $w[$i] = "$pre$core$post";
         $brk   = $post =~ /[:!?]$/ || $post =~ /[(\[]$/ ? 1 : 0;
     }
@@ -455,6 +461,30 @@ sub lead_artist ($a) {
     my @p = split /\s*(?:\s&\s|\s+and\s+|,\s*|;\s*|\s+x\s+|\s+vs\.?\s+|\s+with\s+|\s*\/\s*)\s*/i,
         $a;
     return $p[0] // $a;
+}
+
+# The artist for a compilation track's file name: a known act whole, two
+#   credited names as "A and B", three or more as the lead name alone.
+#   $whole is a hashref of key()s of acts known to be one name.
+sub file_artist ($a, $whole = {}) {
+    return $a if !length $a || $whole->{key($a)};
+    my @p = grep {length} map {s/^(?:and|und|&)\s+//ir}
+        split /\s*(?:\s&\s|\s+and\s+|\s+und\s+|,\s*|;\s*|\s+x\s+|\s+vs\.?\s+|\s+with\s+|\s*\/\s*)\s*/i,
+        $a;
+    return $a    if @p < 2;
+    return $p[0] if @p > 2;
+    return "$p[0] and $p[1]";
+}
+
+# Read the known-act list tuneup writes, one artist name per line
+sub read_whole ($file) {
+    my %w;
+    open(my $fh, '<:utf8', $file) or return \%w;
+    while (my $l = <$fh>) {
+        chomp $l;
+        $w{key($l)} = 1 if length $l && $l !~ /^#/;
+    }
+    return \%w;
 }
 
 # Map one free-form genre token to a canonical genre, or ''

@@ -86,6 +86,7 @@ BEGIN {
     case_artists => 0,                    # title-case artist names too
     split_parens => q{edition},           # "(...)" to subtitle: edition-like only, or all
     trust_tags   => 1,                    # a tagged file's blank album etc. stay blank
+    whole        => "$ENV{HOME}/Music/db/whole-artists.txt",    # acts known to be one name
     );
 }
 
@@ -479,6 +480,13 @@ sub analyze_metadata {
 #     e => extension without the leading dot eg "mp3"
 #     H => head of dest library (eg /home/alice/Music)
 #
+# Known one-name acts, from the list tuneup writes ($OPT{whole})
+my $WHOLE;
+
+sub whole {
+    return $WHOLE //= length($OPT{whole} // q{}) ? TuneUp::read_whole($OPT{whole}) : {};
+}
+
 sub build_newpath {
     my $a        = shift;
     my $template = shift || '%H/%a/%l%Y/%A%t.%e';
@@ -496,7 +504,9 @@ sub build_newpath {
     my $dartist = $OPT{artist_dir} eq 'track' ? $tartist : ($a->{aartist} || $tartist);
     $dartist =~ y{/}{-};
     my $comp   = $a->{comp} && $OPT{compilations};
-    my $fartist = $comp ? $tartist : $dartist;
+    #   A compilation track is filed under its credited artist, two names as
+    #   "A and B", more as the lead name only (TuneUp::file_artist)
+    my $fartist = $comp ? TuneUp::file_artist($a->{artist} // q{}, whole()) : $dartist;
     $fartist = q{} if $fartist eq ($OPT{unknown} // q{}) || $fartist =~ m{^Unknown(?:\s+Artist)?$}i;
     my $single = $OPT{singles} && !$a->{album};
     my $title    = $a->{title}    || '<Untitled>';
@@ -604,10 +614,10 @@ sub common_munge {
     #   parenthetical ("Live", "Remix", "Bonus Track") is a subtitle; others,
     #   as in "Heavy Metal (We Salute You)", are part of the title.
     if (   !$a->{subtitle}
-        && $a->{title} =~ m{\s\((.+?)\)$}
+        && $a->{title} =~ m{\s\(([^()]+)\)$}
         && ($OPT{split_parens} eq 'all' || $1 =~ $TuneUp::EDITION || $1 =~ $TuneUp::JUNK_PAREN))
     {
-        $a->{title} =~ s{\s\((.+?)\)$}{};
+        $a->{title} =~ s{\s\(([^()]+)\)$}{};
         $a->{subtitle} = $1;
     }
     $a->{subtitle} = q{} if lc($a->{subtitle}) eq "audio";
