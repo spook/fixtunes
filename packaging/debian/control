@@ -1,0 +1,14 @@
+Package: fixtunes
+Version: @VERSION@
+Section: sound
+Priority: optional
+Architecture: all
+Installed-Size: @SIZE@
+Depends: perl (>= 5.36), libmp3-tag-perl, libjson-xs-perl, libconst-fast-perl, liburi-perl
+Recommends: ffmpeg
+Suggests: libimage-exiftool-perl
+Maintainer: Steve <spook@ushaunted.com>
+Description: tools to clean up a music library
+ fixtunes corrects file names, folder layout and ID3 tags of a music
+ library.  tuneup builds a new, de-duplicated library from old ones, and
+ ft-hash hashes the audio of MP3 files while ignoring their tags.

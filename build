@@ -1,0 +1,161 @@
+#!/usr/bin/perl
+# build: build, test and package fixtunes.  Run "./build help".
+use v5.36;
+use File::Basename qw/dirname/;
+use File::Copy     qw/copy/;
+use File::Path     qw/make_path remove_tree/;
+use FindBin        qw/$RealBin/;
+use POSIX          qw/strftime/;
+
+chdir $RealBin or die "chdir $RealBin: $!";
+
+my @SCRIPTS = qw/fixtunes tuneup ft-hash/;
+my @MODULES = qw/FixTunes.pm TuneUp.pm/;
+my %POD     = (fixtunes => 'fixtunes', tuneup => 'tuneup', 'ft-hash' => 'man/ft-hash.pod');
+my $DIST    = "$RealBin/dist";
+
+# Return the version from the VERSION file
+sub version {
+    open my $fh, '<', 'VERSION' or die "VERSION: $!";
+    chomp(my $v = <$fh>);
+    return $v;
+}
+
+# Run a command, dying if it fails
+sub run (@cmd) {
+    say "+ @cmd";
+    system(@cmd) == 0 or die "failed: @cmd\n";
+}
+
+# Check that a command is on the PATH, else die with a hint
+sub need ($cmd, $hint) {
+    for my $d (split /:/, $ENV{PATH}) {
+        return if -x "$d/$cmd";
+    }
+    die "$cmd not found; $hint\n";
+}
+
+# Generate the man pages into dist/man
+sub cmd_man {
+    make_path("$DIST/man");
+    my $date = strftime('%Y-%m-%d', gmtime);
+    for my $s (@SCRIPTS) {
+        run('pod2man', '--section=1', '--center=fixtunes', "--release=fixtunes " . version(),
+            "--date=$date", "--name=$s", $POD{$s}, "$DIST/man/$s.1");
+    }
+}
+
+# Check syntax and run the test suite
+sub cmd_test {
+    run($^X, '-I.', '-c', $_) for @SCRIPTS, @MODULES;
+    run('prove', '-I.', 't/');
+}
+
+# Install into DESTDIR/PREFIX (defaults: "" and /usr/local)
+sub cmd_install (%o) {
+    my $dest = $o{destdir} // $ENV{DESTDIR} // '';
+    my $pfx  = $o{prefix}  // $ENV{PREFIX}  // '/usr/local';
+    my $lib  = $o{perllib} // $ENV{PERLLIB} // "$pfx/share/perl5";
+    cmd_man();
+    make_path("$dest$pfx/bin", "$dest$lib", "$dest$pfx/share/man/man1", "$dest$pfx/share/doc/fixtunes");
+    for my $s (@SCRIPTS) {
+        copy($s, "$dest$pfx/bin/$s") or die "$s: $!";
+        chmod 0755, "$dest$pfx/bin/$s";
+        copy("$DIST/man/$s.1", "$dest$pfx/share/man/man1/$s.1") or die "$s.1: $!";
+    }
+    for my $m (@MODULES) {
+        copy($m, "$dest$lib/$m") or die "$m: $!";
+        chmod 0644, "$dest$lib/$m";
+    }
+    copy($_, "$dest$pfx/share/doc/fixtunes/$_") for qw/README.md LICENSE/;
+    say "installed under $dest$pfx (modules in $dest$lib)";
+}
+
+# Build dist/fixtunes_VERSION_all.deb
+sub cmd_deb {
+    need('dpkg-deb', 'install dpkg-dev');
+    my $v    = version();
+    my $root = "$DIST/deb/fixtunes_${v}_all";
+    remove_tree($root);
+    cmd_install(destdir => $root, prefix => '/usr', perllib => '/usr/share/perl5');
+    make_path("$root/DEBIAN");
+    open my $in,  '<', 'packaging/debian/control' or die "control: $!";
+    open my $out, '>', "$root/DEBIAN/control"     or die "control: $!";
+    my $kb = int(du_kb($root));
+    while (<$in>) {
+        s/\@VERSION\@/$v/g;
+        s/\@SIZE\@/$kb/g;
+        print $out $_;
+    }
+    close $out;
+    # Debian wants the licence as "copyright", and docs gzipped
+    rename "$root/usr/share/doc/fixtunes/LICENSE", "$root/usr/share/doc/fixtunes/copyright";
+    run('gzip', '-9nf', glob("$root/usr/share/man/man1/*.1"));
+    run('chmod', '-R', 'go-w', $root);
+    run('fakeroot', 'dpkg-deb', '--build', $root, "$DIST/fixtunes_${v}_all.deb");
+}
+
+# Disk usage of a tree, in KiB
+sub du_kb ($d) {
+    my ($n) = split ' ', `du -sk $d`;
+    return $n;
+}
+
+# Build a source tarball and an RPM from packaging/rpm/fixtunes.spec
+sub cmd_rpm {
+    need('rpmbuild', 'install rpm-build (or: apt install rpm)');
+    my $v   = version();
+    my $top = "$DIST/rpmbuild";
+    remove_tree($top);
+    make_path(map {"$top/$_"} qw/SOURCES SPECS BUILD RPMS SRPMS/);
+    cmd_tarball("$top/SOURCES");
+    open my $in,  '<', 'packaging/rpm/fixtunes.spec' or die "spec: $!";
+    open my $out, '>', "$top/SPECS/fixtunes.spec"    or die "spec: $!";
+    while (<$in>) { s/\@VERSION\@/$v/g; print $out $_ }
+    close $out;
+    # Off an RPM-based system the BuildRequires cannot be satisfied, so skip that check
+    my @nodeps = -e '/etc/redhat-release' ? () : ('--nodeps');
+    run('rpmbuild', @nodeps, '--define', "_topdir $top", '-bb', "$top/SPECS/fixtunes.spec");
+    run('sh', '-c', "cp $top/RPMS/*/*.rpm '$DIST/'");
+}
+
+# Build fixtunes-VERSION.tar.gz (from tracked files) in the given directory
+sub cmd_tarball ($dir = $DIST) {
+    make_path($dir);
+    my $v = version();
+    # Tracked files as of the index, so staged but uncommitted work is included
+    run('sh', '-c', "git ls-files -z | tar --null -T - --transform='s,^,fixtunes-$v/,' -czf '$dir/fixtunes-$v.tar.gz'");
+}
+
+# Remove build output
+sub cmd_clean { remove_tree($DIST) }
+
+# Print usage
+sub cmd_help {
+    print <<"END";
+usage: ./build COMMAND
+
+  man        generate man pages into dist/man
+  test       syntax-check and run the test suite
+  install    install to \$DESTDIR\$PREFIX (default /usr/local; PERLLIB sets module dir)
+  deb        build dist/fixtunes_VERSION_all.deb   (needs dpkg-deb, fakeroot)
+  rpm        build dist/fixtunes-VERSION-1.noarch.rpm   (needs rpmbuild)
+  tarball    build dist/fixtunes-VERSION.tar.gz from tracked files
+  clean      remove dist/
+  all        test, man, deb, and rpm if rpmbuild is present
+END
+}
+
+my $cmd = shift // 'help';
+my %dispatch = (
+    man => \&cmd_man, test => \&cmd_test, install => sub { cmd_install() }, deb => \&cmd_deb,
+    rpm => \&cmd_rpm, tarball => sub { cmd_tarball() }, clean => \&cmd_clean, help => \&cmd_help,
+    all => sub {
+        cmd_test();
+        cmd_man();
+        cmd_deb();
+        cmd_rpm() if grep { -x "$_/rpmbuild" } split /:/, $ENV{PATH};
+    },
+);
+my $f = $dispatch{$cmd} or do { cmd_help(); exit 2 };
+$f->();

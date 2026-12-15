@@ -1,0 +1,26 @@
+=head1 NAME
+
+ft-hash - hash the audio of MP3 files, ignoring their tags
+
+=head1 SYNOPSIS
+
+ find ~/Music -name '*.mp3' | ft-hash
+
+=head1 DESCRIPTION
+
+B<ft-hash> reads file names, one per line, on standard input. For each it
+prints a line of three tab-separated fields: the path, an MD5 hash, and the
+length in bytes of the audio payload.
+
+ID3v2, ID3v1 and APE tags are skipped, and the hash samples three 32 KiB
+blocks at 25%, 50% and 75% of the audio, plus its length. Two copies of a
+song that differ only in their tags therefore hash the same. B<tuneup>(1)
+uses this to find duplicates.
+
+A file that cannot be read gets the hash C<ERR> and length 0.
+
+=head1 SEE ALSO
+
+B<tuneup>(1), B<fixtunes>(1)
+
+=cut
