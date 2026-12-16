@@ -130,6 +130,9 @@ sub analyze {
 
     # Partial analysis
     my $f = analyze_fnam($oldtail);
+
+    # An MP3 that lost its extension, "09. E.vil N.ever D.ies": name it as one
+    $f = analyze_fnam("$oldtail.mp3") if $f->{err} && is_mp3($oldpath);
     my $m = analyze_metadata($oldpath);
     return {
         err     => "Unrecognized",
@@ -487,6 +490,14 @@ sub analyze_metadata {
 #
 # Known one-name acts, from the list tuneup writes ($OPT{whole})
 my $WHOLE;
+
+# Does the file hold MPEG audio?  An ID3v2 tag or an MPEG frame sync at the start
+sub is_mp3 {
+    my $path = shift;
+    open(my $fh, '<:raw', Encode::encode('UTF-8', $path)) or return 0;
+    read($fh, my $b, 3) == 3 or return 0;
+    return $b eq 'ID3' || (ord($b) == 0xFF && (ord(substr($b, 1)) & 0xE0) == 0xE0);
+}
 
 sub whole {
     return $WHOLE //= length($OPT{whole} // q{}) ? TuneUp::read_whole($OPT{whole}) : {};

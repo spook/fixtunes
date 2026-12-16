@@ -459,12 +459,17 @@ sub parse_one ($c) {
         $rec->{year}     = $o->{year} if length $o->{year};
     }
     if (my $o = (length $ytid && overrides()->{$ytid}) || overrides()->{$p}) {
-        $rec->{$_} = $o->{$_} for qw/artist title subtitle album year/;
-        $rec->{$_} = TuneUp::title_case($rec->{$_}) for qw/title subtitle album/;
+        # A field of "*" keeps the parsed value; a kept album keeps its
+        #   subalbum, album artist and track number too
+        my @set = grep {$o->{$_} ne '*'} qw/artist title subtitle album year/;
+        $rec->{$_} = $o->{$_} for @set;
+        $rec->{$_} = TuneUp::title_case($rec->{$_}) for grep {/title|album/} @set;
         $rec->{subtitle} ||= 'Instrumental' if $p =~ /instrumental/i;
-        $rec->{subalbum} = $rec->{aartist} = q{};
-        $rec->{track}    = $rec->{tracks}  = q{};
-        $rec->{va}       = 0;
+        if ($o->{album} ne '*') {
+            $rec->{subalbum} = $rec->{aartist} = q{};
+            $rec->{track}    = $rec->{tracks}  = q{};
+            $rec->{va}       = 0;
+        }
         $rec->{gforce}   = $o->{genres};
         $rec->{kv}{$_}   = $o->{kv}{$_} for keys %{$o->{kv}};
         $rec->{ovr}      = 1;
@@ -1194,6 +1199,9 @@ sub cmd_plan {
                        ($a->{disc} || 1) <=> ($b->{disc} || 1)
                     || $a->{track} <=> $b->{track}
                     || $a->{title} cmp $b->{title}
+                    # The plain recording first: it keeps the plain name,
+                    #   "Song (Instrumental)" goes beside it
+                    || (length $a->{subtitle} ? 1 : 0) <=> (length $b->{subtitle} ? 1 : 0)
             } @$m
             )
         {
