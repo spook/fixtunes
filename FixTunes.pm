@@ -514,7 +514,7 @@ sub build_newpath {
     my $fartist = $comp ? TuneUp::file_artist($a->{artist} // q{}, whole()) : $dartist;
     $fartist = q{} if $fartist eq ($OPT{unknown} // q{}) || $fartist =~ m{^Unknown(?:\s+Artist)?$}i;
     my $single = $OPT{singles} && !$a->{album};
-    my $title    = $a->{title}    || '<Untitled>';
+    my $title    = length($a->{title} // q{}) ? $a->{title} : '<Untitled>';
     my $subtitle = $a->{subtitle} || q{};
     $title .= " ($subtitle)" if $subtitle && ($OPT{subtitle} || $a->{withsub});
     my $artist = $comp ? $OPT{compilations} : ($dartist || $OPT{unknown} || '<Unknown>');
